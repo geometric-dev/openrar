@@ -20,6 +20,7 @@
 #include "../../src/format/header_writer.hpp"
 #include "../../src/io/file_stream.hpp"
 #include "../../src/compress/compress_plan.hpp"
+#include "../../src/compress/solid_packer.hpp"
 #include "../../src/crypto/sha256.hpp"
 
 #include <cassert>
@@ -1600,6 +1601,89 @@ static void test_store_fallback_parallel_crc() {
     std::cout << "[PASS] store-fallback CRC under parallel compression (v1.42.0)\n";
 }
 
+// Regression test: in a solid batch where a spooled (> 16 MiB) file precedes an
+// in-memory (<= 16 MiB) file, prepare_add_file used to install a stack-local
+// SpoolSinkCtx callback on the shared SolidPacker without clearing it on exit.
+// The subsequent in-memory member then drained through the dangling callback and
+// failed. Verify that packing [>16 MiB file, directory, small file in subdir]
+// through one SolidPacker succeeds and round-trips byte-identically.
+static void test_solid_spool_then_in_memory_sink_reset() {
+    fs::path dir = make_scratch_dir("solid_spool_sink_reset");
+    std::error_code ec;
+    fs::create_directories(dir / "sub", ec);
+
+    fs::path big_path = dir / "nums.txt";
+    fs::path small_path = dir / "sub" / "a.txt";
+
+    // Write a 17 MiB (> SPOOL_MEMORY_THRESHOLD) compressible file so the
+    // streaming spool path runs quickly.
+    constexpr size_t BIG_SIZE = 17u * 1024u * 1024u;
+    openrar::crypto::Crc32 big_crc_calc;
+    {
+        std::ofstream out(big_path, std::ios::binary);
+        std::vector<char> chunk(1024u * 1024u);
+        for (size_t i = 0; i < chunk.size(); ++i) {
+            chunk[i] = static_cast<char>('0' + (i % 10u));
+        }
+        for (size_t mb = 0; mb < 17u; ++mb) {
+            chunk[0] = static_cast<char>('A' + (mb % 26u));
+            out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            big_crc_calc.update(reinterpret_cast<const openrar::core::byte*>(chunk.data()),
+                                chunk.size());
+        }
+    }
+    const uint32_t expected_big_crc = big_crc_calc.get();
+
+    const std::string small_content = "x\n";
+    {
+        std::ofstream out(small_path, std::ios::binary);
+        out.write(small_content.data(), static_cast<std::streamsize>(small_content.size()));
+    }
+
+    openrar::compress::SolidPacker solid_packer(3, 8u * 1024u * 1024u);
+
+    std::vector<ArchiveMutator::PreparedAdd> batch(3);
+    batch[0].src_path = big_path;
+    batch[0].entry_name = "nums.txt";
+    REQUIRE(ArchiveMutator::prepare_add_file(
+        big_path, "nums.txt", 3, "", batch[0], openrar::archive::time_flags::MTIME, 0, false, false,
+        /*is_solid=*/true, /*direct_stream=*/false, {}, "", "", /*threads=*/1, &solid_packer,
+        /*solid_chain_member=*/false));
+    REQUIRE(!batch[0].spool_path.empty());
+    REQUIRE(batch[0].fb.unp_size == BIG_SIZE);
+    REQUIRE(batch[0].fb.data_crc32 == expected_big_crc);
+
+    batch[1].src_path = dir / "sub";
+    batch[1].entry_name = "sub";
+    REQUIRE(ArchiveMutator::prepare_add_dir(dir / "sub", "sub", batch[1],
+                                            openrar::archive::time_flags::MTIME));
+
+    batch[2].src_path = small_path;
+    batch[2].entry_name = "sub/a.txt";
+    REQUIRE(ArchiveMutator::prepare_add_file(
+        small_path, "sub/a.txt", 3, "", batch[2], openrar::archive::time_flags::MTIME, 0, false,
+        false, /*is_solid=*/true, /*direct_stream=*/false, {}, "", "", /*threads=*/1, &solid_packer,
+        /*solid_chain_member=*/true));
+    REQUIRE(batch[2].spool_path.empty());
+
+    fs::path arc = dir / "solid.rar";
+    REQUIRE(ArchiveMutator::write_batch_add(arc, batch, {}, "", false, {}, /*is_solid=*/true));
+
+    engine::ArchiveReader reader;
+    REQUIRE(reader.open(arc));
+    REQUIRE(reader.entries().size() == 3);
+    for (const auto& entry : reader.entries()) {
+        REQUIRE(reader.test_entry(entry));
+    }
+    std::vector<openrar::core::byte> extracted;
+    REQUIRE(reader.extract_entry_to_memory(2, extracted, 1024, {}) == RAR_OK);
+    REQUIRE(extracted.size() == small_content.size());
+    REQUIRE(std::memcmp(extracted.data(), small_content.data(), small_content.size()) == 0);
+
+    fs::remove_all(dir, ec);
+    std::cout << "[PASS] solid spool-to-in-memory SolidPacker sink reset\n";
+}
+
 static const openrar::test::Case k_cases[] = {
     {"test_delete_roundtrip", test_delete_roundtrip, false},
     {"test_delete_removes_ads_children", test_delete_removes_ads_children, false},
@@ -1624,6 +1708,8 @@ static const openrar::test::Case k_cases[] = {
     {"test_direct_stream_compression_and_backpatch", test_direct_stream_compression_and_backpatch,
      false},
     {"test_store_fallback_parallel_crc", test_store_fallback_parallel_crc, false},
+    {"test_solid_spool_then_in_memory_sink_reset", test_solid_spool_then_in_memory_sink_reset,
+     false},
     {"test_off_grid_dict_snap_roundtrip", test_off_grid_dict_snap_roundtrip, false},
     {"test_xattr_namespace_policy", test_xattr_namespace_policy, false},
     {"test_xattr_capture_roundtrip", test_xattr_capture_roundtrip, false},

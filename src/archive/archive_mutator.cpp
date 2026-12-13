@@ -1304,6 +1304,7 @@ bool ArchiveMutator::prepare_add_file(
                     // decoder's window and would desynchronize the chain.
                     // The block codec's overhead for incompressible members
                     // is a few per-mille; correctness wins.
+                    solid_packer->set_sink(nullptr, nullptr);
                     comp_ok = solid_packer->pack_begin(solid_chain_member);
                     if (comp_ok) {
                         comp_ok = solid_packer->pack_feed(uncompressed.data(), uncompressed.size());
@@ -1496,6 +1497,10 @@ bool ArchiveMutator::prepare_add_file(
                             decltype(write_spool_chunk)* writer;
                             bool ok;
                         } sctx{&write_spool_chunk, true};
+                        struct SolidSinkGuard {
+                            compress::SolidPacker* packer;
+                            ~SolidSinkGuard() { packer->set_sink(nullptr, nullptr); }
+                        } sink_guard{solid_packer};
                         solid_packer->set_sink(
                             [](void* user, const core::byte* data, size_t size) -> int {
                                 auto* ctx = static_cast<SpoolSinkCtx*>(user);
