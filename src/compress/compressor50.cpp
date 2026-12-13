@@ -87,8 +87,19 @@ void HuffmanBuilder::build_lengths(const core::uint32* freq, core::uint32 size,
     }
     if (used == 0) return;
     if (used == 1) {
+        // Complete the prefix code to Kraft sum = 1 (two 1-bit codes) so strict
+        // decoders that require every non-empty Huffman table to be complete
+        // accept the block.
+        core::uint32 sym = 0;
         for (core::uint32 i = 0; i < size; i++) {
-            if (freq[i] != 0) lengths[i] = 1;
+            if (freq[i] != 0) {
+                sym = i;
+                break;
+            }
+        }
+        lengths[sym] = 1;
+        if (size >= 2) {
+            lengths[sym == 0 ? 1 : 0] = 1;
         }
         return;
     }

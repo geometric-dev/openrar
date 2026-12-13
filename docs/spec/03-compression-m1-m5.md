@@ -127,6 +127,8 @@ Canonical, MSB-first, increasing symbol order within equal length:
 
 Decoder builds `DecodeLen[1..15]` and the decode-position table from `BlCount` and uses quick table (`QUICK_BITS 10`, `QUICK_SIZE 1024`) plus slow path for codes longer than 10 bits. Kraft sum may be incomplete (sparse alphabets) — decoder must accept `upper != 1<<16`.
 
+**Encoder contract (normative): every non-empty table must be complete.** For each of the five Huffman tables (`BD`, `LD`, `DD`, `LDD`, `RD`), the encoder must emit either an empty table (all bit-lengths `0`, when an auxiliary alphabet is unused in the block) or a complete prefix code whose Kraft sum equals `1` (`sum 2^(-Len[i]) == 1`). When an alphabet has only one used symbol (`used == 1`), the encoder pairs it with one unused sibling at bit-length `1` (`1/2 + 1/2 = 1`) rather than emitting a single length-`1` code (`1/2`), because strict third-party decoders reject non-empty incomplete Huffman tables as corrupt data. The decoder keeps accepting incomplete tables for foreign-archive tolerance.
+
 A bit-length of `0` means the symbol is **absent**: it has no code and must not occur in the stream. A decoder that decodes an absent symbol must treat the stream as corrupt. An encoder must treat an absent symbol's cost as infinite — a zero-length code is absence, never a free (`0`-bit) code.
 
 `BC` lengths use `max_bits 15` as well, but the *encoder* must ensure no `BC` length equals `15` without escaping: an low-distance table (`LDD`) length of `15` in the `BD` stream must be encoded as `15` (escape) + `0` (literal). Practically this means if any `LenBD[i]==15`, emit `15,0` (8 bits) not `15` alone.
@@ -261,5 +263,6 @@ The compressed stream itself is not checksummed per block beyond the block heade
 * Match admissibility: `L ≥ 2 + inc(D)` — filter unrepresentable pairs, never clamp (§Admissibility under Length encoding).
 * Tables: the encoder sets `0x80` and writes a description on **every** block; it never emits flag-clear (§Table lifecycle). Flag-clear blocks keep the tables in force and consume no description bits; never decode against empty tables. Do not reintroduce reuse — see §Reopening table reuse.
 * Zero bit-length = symbol absent (infinite encoder cost; corrupt stream if decoded).
+* Every non-empty encoder Huffman table (`BD`, `LD`, `DD`, `LDD`, `RD`) must have Kraft sum `= 1` (pair single-symbol tables with a dummy length-`1` sibling); decoder continues to accept incomplete tables for foreign archives.
 * low-distance table (`LDD`) only when `distance slot ≥ 10` (`dist_bits ≥ 4`, `distance ≥ 33`); DD slots 0–3 are the fixed distances 1–4, not rep slots.
 * Encoder must respect `MaxDist` and `AvailableAt` bounds.

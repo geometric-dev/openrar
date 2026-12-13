@@ -3044,16 +3044,19 @@ void test_slot257_pure_addition_suppressed() {
         // v2.1.0 Track E Forward-Arrival relaxation and bit-density selection re-capture (OPENRAR_REFCAP=1).
         // v2.1.1: text64k m1 re-captured for lazy matching at m1/m2 (was c3b2561b...); every
         // other digest below is unchanged, which is what pins the change to m1/m2 only.
+        // Single-symbol Huffman completeness fix: zeros1m (was cd3edbef...) and farrepeat
+        // (was bdb80ea9...) emit complete 2-symbol tables for single-symbol alphabets; text64k,
+        // rand256k, and mixed remain byte-identical.
         {"text64k", 1, "e0ee201e518a5e77f1341e5b15a77efc9dbad6d958dedba5247758d955b0d02e"},
         {"text64k", 3, "91c101b563cfef69633b5caf071b08080303813e092fa3f35f0b6fb67e5d93e7"},
         {"rand256k", 1, "bb60fca9790e03e97adbb8293e12caee3bccaff09bd78169ae0a7ed5f6f555a6"},
         {"rand256k", 3, "bb60fca9790e03e97adbb8293e12caee3bccaff09bd78169ae0a7ed5f6f555a6"},
-        {"zeros1m", 1, "cd3edbefbee7c6e94da6fe07b9a5b385acfddb2a9d387706effebdb6343858aa"},
-        {"zeros1m", 3, "cd3edbefbee7c6e94da6fe07b9a5b385acfddb2a9d387706effebdb6343858aa"},
+        {"zeros1m", 1, "d65b1c4ba7bb57ccaab99d6941d9ae367b88b92b43791985649c28aa7827c2f4"},
+        {"zeros1m", 3, "d65b1c4ba7bb57ccaab99d6941d9ae367b88b92b43791985649c28aa7827c2f4"},
         {"mixed", 1, "15a4179c3715d7cd0d4e98a1b6c9f5d668e5fe646003371b172f5946c6d7f6b3"},
         {"mixed", 3, "32fa0f7a175520e0cf2ef4ba9c5b80a1d135d686525e25bbfe171925a5a69f5b"},
-        {"farrepeat", 1, "bdb80ea91cd0cbde64b19edaf6b72a8b499139979fe45db5ccbc13873a035340"},
-        {"farrepeat", 3, "bdb80ea91cd0cbde64b19edaf6b72a8b499139979fe45db5ccbc13873a035340"},
+        {"farrepeat", 1, "3d7a99afb15bf89c11f45782929557c6efd0d44690e473d1542402906d9a8810"},
+        {"farrepeat", 3, "3d7a99afb15bf89c11f45782929557c6efd0d44690e473d1542402906d9a8810"},
     };
 
     const bool refcap = std::getenv("OPENRAR_REFCAP") != nullptr;
@@ -3120,16 +3123,18 @@ void test_selection_reference() {
     } expected[] = {
         // v2.1.0 Track E Forward-Arrival relaxation and bit-density selection re-capture (OPENRAR_REFCAP=1).
         // v2.1.1: text64k m1 re-captured for lazy matching at m1/m2 (was c3b2561b...).
+        // Single-symbol Huffman completeness fix: zeros1m (was 29ec3e3b...) and farrepeat
+        // (was b1bffbe2...) re-captured; text64k, rand256k, and mixed remain byte-identical.
         {"text64k", 1, "e0ee201e518a5e77f1341e5b15a77efc9dbad6d958dedba5247758d955b0d02e"},
         {"text64k", 3, "91c101b563cfef69633b5caf071b08080303813e092fa3f35f0b6fb67e5d93e7"},
         {"rand256k", 1, "bb60fca9790e03e97adbb8293e12caee3bccaff09bd78169ae0a7ed5f6f555a6"},
         {"rand256k", 3, "bb60fca9790e03e97adbb8293e12caee3bccaff09bd78169ae0a7ed5f6f555a6"},
-        {"zeros1m", 1, "29ec3e3b63ce29b429e56bf8910b422ee7e51dcae899fbd1ac82f5afa4f86e1d"},
-        {"zeros1m", 3, "29ec3e3b63ce29b429e56bf8910b422ee7e51dcae899fbd1ac82f5afa4f86e1d"},
+        {"zeros1m", 1, "7b2b88c16420174b61c357273c874d4fb1b83e437027f3b2eb369f2bf833854d"},
+        {"zeros1m", 3, "7b2b88c16420174b61c357273c874d4fb1b83e437027f3b2eb369f2bf833854d"},
         {"mixed", 1, "15a4179c3715d7cd0d4e98a1b6c9f5d668e5fe646003371b172f5946c6d7f6b3"},
         {"mixed", 3, "32fa0f7a175520e0cf2ef4ba9c5b80a1d135d686525e25bbfe171925a5a69f5b"},
-        {"farrepeat", 1, "b1bffbe2c04024826cdb803e8621ffd93550d27a98a5124a04309170e3b0fa0e"},
-        {"farrepeat", 3, "b1bffbe2c04024826cdb803e8621ffd93550d27a98a5124a04309170e3b0fa0e"},
+        {"farrepeat", 1, "9716f0f0062f93279450be37601fb95282c5b5c95bd838f502b6de0dbd15df1f"},
+        {"farrepeat", 3, "9716f0f0062f93279450be37601fb95282c5b5c95bd838f502b6de0dbd15df1f"},
     };
     const bool refcap = std::getenv("OPENRAR_REFCAP") != nullptr;
     for (const auto& c : corpora) {
@@ -3970,6 +3975,167 @@ void test_huffman_builder_kraft_exactness() {
     std::cout << "[PASS] HuffmanBuilder Kraft-exact downward length-limiting (OPT-04)\n";
 }
 
+void test_huffman_single_symbol_complete_tree() {
+    // 1. Direct unit checks: any single-symbol alphabet of size >= 2 must emit
+    //    a complete prefix code (Kraft sum == 1 << max_bits) so strict third-party
+    //    decoders accept it.
+    constexpr core::uint32 MAX_BITS = 15;
+    constexpr core::uint32 KRAFT_TARGET = 1u << MAX_BITS;
+    const core::uint32 sizes[] = {Compressor50::BC, Compressor50::LDC, Compressor50::RC,
+                                  Compressor50::DCB, Compressor50::NC};
+    for (core::uint32 sz : sizes) {
+        const core::uint32 syms[] = {0u, 1u, sz / 2, sz - 1};
+        for (core::uint32 sym : syms) {
+            std::vector<core::uint32> freq(sz, 0);
+            std::vector<core::byte> lengths(sz, 0);
+            freq[sym] = 42;
+            HuffmanBuilder::build_lengths(freq.data(), sz, MAX_BITS, lengths.data());
+
+            REQUIRE(lengths[sym] == 1);
+            core::uint32 kraft_sum = 0;
+            core::uint32 nonzero = 0;
+            for (core::uint32 i = 0; i < sz; ++i) {
+                if (lengths[i] > 0) {
+                    REQUIRE(lengths[i] <= MAX_BITS);
+                    kraft_sum += 1u << (MAX_BITS - lengths[i]);
+                    nonzero++;
+                }
+            }
+            REQUIRE(nonzero == 2);
+            REQUIRE(kraft_sum == KRAFT_TARGET);
+
+            HuffmanDecoder dec;
+            REQUIRE(dec.build(lengths.data(), sz));
+        }
+    }
+
+    // 2. End-to-end stream check on inputs that previously triggered single-symbol
+    //    DD / LDD / RD tables (300 bytes of 'a' and a short mixed run). Parse every
+    //    block's transmitted Huffman tables and assert every non-empty table is complete.
+    auto check_kraft = [](const core::byte* lens, core::uint32 n) {
+        core::uint32 kraft_sum = 0;
+        core::uint32 used = 0;
+        for (core::uint32 i = 0; i < n; ++i) {
+            if (lens[i] > 0) {
+                REQUIRE(lens[i] <= 15);
+                kraft_sum += 1u << (15u - lens[i]);
+                used++;
+            }
+        }
+        if (used > 0) {
+            REQUIRE(kraft_sum == (1u << 15));
+        }
+    };
+
+    std::vector<std::vector<core::byte>> inputs;
+    inputs.emplace_back(300, static_cast<core::byte>('a'));
+    {
+        std::vector<core::byte> mixed(50, static_cast<core::byte>('a'));
+        const char* mid = "bcdefgh";
+        mixed.insert(mixed.end(), mid, mid + 7);
+        mixed.insert(mixed.end(), 50, static_cast<core::byte>('a'));
+        inputs.push_back(std::move(mixed));
+    }
+
+    for (const auto& input : inputs) {
+        for (int method : {1, 3, 5}) {
+            std::vector<core::byte> packed;
+            REQUIRE(
+                Compressor50::compress_buffer(input.data(), input.size(), packed, method, 0x20000));
+            REQUIRE(!packed.empty());
+
+            // Walk every RAR5 block header and parse its BD/LD/DD/LDD/RD tables.
+            size_t pos = 0;
+            core::uint32 blocks = 0;
+            while (pos < packed.size()) {
+                REQUIRE(pos + 2 <= packed.size());
+                core::byte flags = packed[pos++];
+                core::byte cksum = packed[pos++];
+                core::uint32 byte_count = ((flags >> 3) & 3u) + 1u;
+                REQUIRE(byte_count <= 3u);
+                REQUIRE(pos + byte_count <= packed.size());
+                core::uint32 block_size = 0;
+                for (core::uint32 i = 0; i < byte_count; ++i) {
+                    block_size |= static_cast<core::uint32>(packed[pos + i]) << (8u * i);
+                }
+                pos += byte_count;
+                core::byte expect_ck = static_cast<core::byte>(
+                    0x5Au ^ flags ^ (block_size & 0xFFu) ^ ((block_size >> 8) & 0xFFu) ^
+                    ((block_size >> 16) & 0xFFu));
+                REQUIRE(cksum == expect_ck);
+                REQUIRE(pos + block_size <= packed.size());
+
+                if ((flags & 0x80u) != 0 && block_size > 0) {
+                    BitReader br(packed.data() + pos, block_size);
+                    core::byte bd_len[Compressor50::BC] = {};
+                    for (core::uint32 i = 0; i < Compressor50::BC;) {
+                        core::uint32 v = br.get_bits(4);
+                        if (v == 15u) {
+                            core::uint32 zc = br.get_bits(4);
+                            if (zc == 0u) {
+                                bd_len[i++] = 15;
+                            } else {
+                                core::uint32 run = zc + 2u;
+                                for (core::uint32 k = 0; k < run && i < Compressor50::BC; ++k) {
+                                    bd_len[i++] = 0;
+                                }
+                            }
+                        } else {
+                            bd_len[i++] = static_cast<core::byte>(v);
+                        }
+                    }
+                    check_kraft(bd_len, Compressor50::BC);
+
+                    HuffmanDecoder bd_dec;
+                    REQUIRE(bd_dec.build(bd_len, Compressor50::BC));
+
+                    core::byte table[Compressor50::TABLE_SIZE] = {};
+                    for (core::uint32 i = 0; i < Compressor50::TABLE_SIZE;) {
+                        core::uint32 sym = bd_dec.decode(br);
+                        if (sym < 16u) {
+                            table[i++] = static_cast<core::byte>(sym);
+                        } else if (sym == 16u || sym == 17u) {
+                            REQUIRE(i > 0);
+                            core::uint32 run =
+                                (sym == 16u) ? (br.get_bits(3) + 3u) : (br.get_bits(7) + 11u);
+                            core::byte prev = table[i - 1];
+                            for (core::uint32 k = 0; k < run && i < Compressor50::TABLE_SIZE; ++k) {
+                                table[i++] = prev;
+                            }
+                        } else {
+                            REQUIRE((sym == 18u || sym == 19u));
+                            core::uint32 run =
+                                (sym == 18u) ? (br.get_bits(3) + 3u) : (br.get_bits(7) + 11u);
+                            for (core::uint32 k = 0; k < run && i < Compressor50::TABLE_SIZE; ++k) {
+                                table[i++] = 0;
+                            }
+                        }
+                    }
+
+                    check_kraft(table, Compressor50::NC);
+                    check_kraft(table + Compressor50::NC, Compressor50::DCB);
+                    check_kraft(table + Compressor50::NC + Compressor50::DCB, Compressor50::LDC);
+                    check_kraft(table + Compressor50::NC + Compressor50::DCB + Compressor50::LDC,
+                                Compressor50::RC);
+                }
+
+                pos += block_size;
+                blocks++;
+                if ((flags & 0x40u) != 0) break;
+            }
+            REQUIRE(blocks >= 1);
+            REQUIRE(pos == packed.size());
+
+            // Verify byte-exact round-trip decode.
+            std::vector<core::byte> restored;
+            Decompressor50 dec(0x20000);
+            REQUIRE(dec.decompress_to_vector(packed.data(), packed.size(), restored, false));
+            REQUIRE(restored == input);
+        }
+    }
+    std::cout << "[PASS] HuffmanBuilder single-symbol complete prefix codes\n";
+}
+
 void test_external_buffer_zero_internal_alloc() {
     std::vector<core::byte> src = t9_text(16384);
     Compressor50 packer;
@@ -4687,6 +4853,7 @@ static const openrar::test::Case k_cases[] = {
     {"test_compressor50_unpacked_crc32_filtered_and_plain",
      test_compressor50_unpacked_crc32_filtered_and_plain, false},
     {"test_huffman_builder_kraft_exactness", test_huffman_builder_kraft_exactness, false},
+    {"test_huffman_single_symbol_complete_tree", test_huffman_single_symbol_complete_tree, false},
     {"test_external_buffer_zero_internal_alloc", test_external_buffer_zero_internal_alloc, false},
     {"test_bitreader_refill_short_tail", test_bitreader_refill_short_tail, false},
     {"test_filter_wrapping_and_oversized_region_ram_cap",
