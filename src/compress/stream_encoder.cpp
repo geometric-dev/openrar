@@ -54,6 +54,7 @@ bool StreamEncoder::feed(const core::byte* src, size_t n) {
     if (!started_) {
         if (!packer_.begin_stream(method_, win_size_)) return false;
         packer_.set_filter_config(filter_cfg_);
+        packer_.set_cancel(cancel_cb_, cancel_user_);
         packer_.set_memory_dest(&scratch_);
         started_ = true;
     }
@@ -117,6 +118,7 @@ bool StreamEncoder::pack_solid_begin(bool continue_window) {
     scratch_.clear();
     if (!packer_.begin_stream(method_, win_size_, continue_window)) return false;
     packer_.set_filter_config(filter_cfg_);
+    packer_.set_cancel(cancel_cb_, cancel_user_);
     packer_.set_memory_dest(&scratch_);
     started_ = true;
     return true;

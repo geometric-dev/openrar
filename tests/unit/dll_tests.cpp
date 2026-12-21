@@ -1,5 +1,7 @@
 #include "openrar/openrar_dll.h"
+#include <atomic>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <string>
@@ -1028,6 +1030,316 @@ static void test_stateless_limits() {
     std::cout << "PASS test_stateless_limits\n";
 }
 
+static void test_create_file_opts2_budget_and_progress() {
+    REQUIRE((openrar_abi_features() & OPENRAR_ABI_FEATURE_CREATE_BUDGET) != 0);
+
+    auto temp_dir = std::filesystem::temp_directory_path() / "openrar_dll_opts2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    // Deterministic pseudo-random buffer helper
+    auto write_pattern_file = [](const std::filesystem::path& p, size_t sz, uint32_t seed) {
+        FILE* f = std::fopen(p.string().c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::vector<uint8_t> buf(65536);
+        uint32_t x = seed;
+        size_t rem = sz;
+        while (rem > 0) {
+            size_t take = std::min(rem, buf.size());
+            for (size_t i = 0; i < take; ++i) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                buf[i] = static_cast<uint8_t>(x & 0xFF);
+            }
+            REQUIRE(std::fwrite(buf.data(), 1, take, f) == take);
+            rem -= take;
+        }
+        std::fclose(f);
+    };
+
+    struct ProgState {
+        uint64_t calls{0};
+        uint64_t last_done{0};
+        uint64_t last_total{0};
+        bool monotonic{true};
+        bool saw_intermediate{false};
+        bool total_consistent{true};
+    };
+    auto prog_cb = [](void* user, uint64_t done, uint64_t total) {
+        auto* s = static_cast<ProgState*>(user);
+        if (s->calls > 0 && done < s->last_done) s->monotonic = false;
+        if (s->calls > 0 && total != s->last_total) s->total_consistent = false;
+        if (done > total) s->monotonic = false;
+        if (done > 0 && done < total) s->saw_intermediate = true;
+        s->last_done = done;
+        s->last_total = total;
+        ++s->calls;
+    };
+
+    // 1. Single 20 MiB file (> SPOOL_MEMORY_THRESHOLD): verify mid-file byte progress
+    constexpr size_t BIG_SIZE = 20u * 1024u * 1024u;
+    auto big_src = temp_dir / "big.bin";
+    write_pattern_file(big_src, BIG_SIZE, 0x12345678u);
+
+    auto big_arc = temp_dir / "big.rar";
+    std::string big_src_s = big_src.string();
+    const char* single_srcs[] = {big_src_s.c_str()};
+    const char* single_names[] = {"big.bin"};
+
+    ProgState big_prog;
+    int rc = openrar_archive_create_file_opts2(
+        big_arc.string().c_str(), single_srcs, single_names, 1, /*method=*/3, /*dict_size=*/0,
+        /*password=*/nullptr, /*encrypt_headers=*/0, /*solid=*/0, OPENRAR_FILTER_DEFAULT,
+        /*threads=*/2, /*memory_budget=*/32ULL * 1024ULL * 1024ULL, prog_cb, nullptr, &big_prog);
+    REQUIRE(rc == RAR_OK);
+    REQUIRE(big_prog.monotonic);
+    REQUIRE(big_prog.total_consistent);
+    REQUIRE(big_prog.calls >= 4);
+    REQUIRE(big_prog.saw_intermediate);
+    REQUIRE(big_prog.last_total == BIG_SIZE);
+    REQUIRE(big_prog.last_done == BIG_SIZE);
+
+    uint32_t h_big =
+        openrar_archive_open_file(big_arc.string().c_str(), nullptr, nullptr, nullptr, nullptr);
+    REQUIRE(h_big != 0);
+    REQUIRE(openrar_archive_handle_test(h_big, 0, nullptr, nullptr, nullptr) == RAR_OK);
+    openrar_archive_close(h_big);
+
+    // 2. Multi-file batch under tight 16 MiB budget: plain, solid, encrypted, -hp solid -m5, store
+    auto sub_dir = temp_dir / "empty_dir";
+    std::filesystem::create_directories(sub_dir, ec);
+    auto empty_file = temp_dir / "empty.bin";
+    write_pattern_file(empty_file, 0, 1u);
+
+    std::vector<std::string> batch_src_s;
+    std::vector<std::string> batch_name_s;
+    uint64_t expected_total = 0;
+    constexpr size_t PART_SIZE = 3u * 1024u * 1024u;
+    for (int i = 0; i < 4; ++i) {
+        auto p = temp_dir / ("part_" + std::to_string(i) + ".bin");
+        write_pattern_file(p, PART_SIZE, static_cast<uint32_t>(100 + i));
+        batch_src_s.push_back(p.string());
+        batch_name_s.push_back("part_" + std::to_string(i) + ".bin");
+        expected_total += PART_SIZE;
+    }
+    batch_src_s.push_back(sub_dir.string());
+    batch_name_s.push_back("empty_dir");
+    batch_src_s.push_back(empty_file.string());
+    batch_name_s.push_back("empty.bin");
+
+    std::vector<const char*> batch_srcs;
+    std::vector<const char*> batch_names;
+    for (size_t i = 0; i < batch_src_s.size(); ++i) {
+        batch_srcs.push_back(batch_src_s[i].c_str());
+        batch_names.push_back(batch_name_s[i].c_str());
+    }
+
+    struct CaseCfg {
+        const char* fname;
+        int method;
+        const char* pw;
+        int hp;
+        int solid;
+        uint32_t threads;
+        uint64_t budget;
+    };
+    const CaseCfg cfgs[] = {
+        {"batch_m0.rar", 0, nullptr, 0, 0, 4, 16ULL * 1024ULL * 1024ULL},
+        {"batch_m3.rar", 3, nullptr, 0, 0, 4, 16ULL * 1024ULL * 1024ULL},
+        {"batch_m3_solid.rar", 3, nullptr, 0, 1, 4, 16ULL * 1024ULL * 1024ULL},
+        {"batch_m3_pw.rar", 3, "pw123", 0, 0, 2, 16ULL * 1024ULL * 1024ULL},
+        {"batch_m5_hp_solid.rar", 5, "pw123", 1, 1, 2, 16ULL * 1024ULL * 1024ULL},
+    };
+    for (const auto& c : cfgs) {
+        auto arc_p = temp_dir / c.fname;
+        ProgState ps;
+        rc = openrar_archive_create_file_opts2(
+            arc_p.string().c_str(), batch_srcs.data(), batch_names.data(),
+            static_cast<uint32_t>(batch_srcs.size()), c.method, /*dict_size=*/0, c.pw, c.hp,
+            c.solid, OPENRAR_FILTER_DEFAULT, c.threads, c.budget, prog_cb, nullptr, &ps);
+        REQUIRE(rc == RAR_OK);
+        REQUIRE(ps.monotonic);
+        REQUIRE(ps.total_consistent);
+        REQUIRE(ps.calls >= 2);
+        REQUIRE(ps.last_total == expected_total);
+        REQUIRE(ps.last_done == expected_total);
+
+        uint32_t h =
+            openrar_archive_open_file(arc_p.string().c_str(), c.pw, nullptr, nullptr, nullptr);
+        REQUIRE(h != 0);
+        uint32_t cnt = 0;
+        void* ents = nullptr;
+        void* paths = nullptr;
+        size_t paths_sz = 0;
+        REQUIRE(openrar_archive_handle_list(h, &cnt, &ents, &paths, &paths_sz) == RAR_OK);
+        REQUIRE(cnt == batch_srcs.size());
+        openrar_archive_list_free(ents, paths, paths_sz);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            REQUIRE(openrar_archive_handle_test(h, i, nullptr, nullptr, nullptr) == RAR_OK);
+        }
+        openrar_archive_close(h);
+    }
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "PASS test_create_file_opts2_budget_and_progress\n";
+}
+
+static void test_create_file_opts2_cancel() {
+    auto temp_dir = std::filesystem::temp_directory_path() / "openrar_dll_opts2_cancel_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    auto write_file = [](const std::filesystem::path& p, size_t sz, uint32_t seed) {
+        FILE* f = std::fopen(p.string().c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::vector<uint8_t> buf(65536);
+        uint32_t x = seed;
+        size_t rem = sz;
+        while (rem > 0) {
+            size_t take = std::min(rem, buf.size());
+            for (size_t i = 0; i < take; ++i) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                buf[i] = static_cast<uint8_t>(x & 0xFF);
+            }
+            REQUIRE(std::fwrite(buf.data(), 1, take, f) == take);
+            rem -= take;
+        }
+        std::fclose(f);
+    };
+
+    auto count_temp_files = [&](const std::filesystem::path& dir) -> size_t {
+        size_t n = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.find("app_tmp") != std::string::npos ||
+                name.find("spool_tmp") != std::string::npos) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    struct CancelCtx {
+        uint64_t trip_at_bytes{0};
+        std::atomic<bool> tripped{false};
+        uint64_t last_done{0};
+    };
+    auto prog_cb = [](void* user, uint64_t done, uint64_t) {
+        auto* ctx = static_cast<CancelCtx*>(user);
+        ctx->last_done = done;
+        if (done >= ctx->trip_at_bytes) {
+            ctx->tripped.store(true, std::memory_order_relaxed);
+        }
+    };
+    auto cancel_cb = [](void* user) -> int {
+        auto* ctx = static_cast<CancelCtx*>(user);
+        return ctx->tripped.load(std::memory_order_relaxed) ? 1 : 0;
+    };
+
+    // 1. Mid-file cancel on a 24 MiB single file across direct-stream (-m3), deferred-CRC (-m0),
+    //    and encrypted spool (-m3 -p); verify sentinel arc_path is untouched and no temps leak.
+    constexpr size_t SINGLE_SZ = 24u * 1024u * 1024u;
+    auto big_src = temp_dir / "cancel_big.bin";
+    write_file(big_src, SINGLE_SZ, 0xCAFEBABEu);
+    std::string big_src_s = big_src.string();
+    const char* single_srcs[] = {big_src_s.c_str()};
+    const char* single_names[] = {"cancel_big.bin"};
+
+    // Create a valid pre-existing archive at sentinel_arc so write_batch_add_ex
+    // enters the streaming write path, then confirm abort leaves it untouched.
+    auto sentinel_src = temp_dir / "sentinel_src.txt";
+    {
+        FILE* f = std::fopen(sentinel_src.string().c_str(), "wb");
+        REQUIRE(f != nullptr);
+        const char msg[] = "EXISTING_ARCHIVE_SENTINEL";
+        REQUIRE(std::fwrite(msg, 1, sizeof(msg) - 1, f) == sizeof(msg) - 1);
+        std::fclose(f);
+    }
+    auto sentinel_arc = temp_dir / "sentinel.rar";
+    std::string sentinel_src_s = sentinel_src.string();
+    const char* sent_srcs[] = {sentinel_src_s.c_str()};
+    const char* sent_names[] = {"sentinel.txt"};
+    REQUIRE(openrar_archive_create_file(sentinel_arc.string().c_str(), sent_srcs, sent_names, 1, 0,
+                                        0) == RAR_OK);
+    const auto sentinel_orig_size = std::filesystem::file_size(sentinel_arc);
+    std::vector<uint8_t> sentinel_orig_bytes(static_cast<size_t>(sentinel_orig_size));
+    {
+        FILE* f = std::fopen(sentinel_arc.string().c_str(), "rb");
+        REQUIRE(f != nullptr);
+        REQUIRE(std::fread(sentinel_orig_bytes.data(), 1, sentinel_orig_bytes.size(), f) ==
+                sentinel_orig_bytes.size());
+        std::fclose(f);
+    }
+
+    struct SingleCancelCase {
+        int method;
+        const char* pw;
+    };
+    const SingleCancelCase single_cases[] = {
+        {3, nullptr},
+        {0, nullptr},
+        {3, "secret"},
+    };
+    for (const auto& sc : single_cases) {
+        CancelCtx ctx;
+        ctx.trip_at_bytes = 2ULL * 1024ULL * 1024ULL;
+        int rc = openrar_archive_create_file_opts2(
+            sentinel_arc.string().c_str(), single_srcs, single_names, 1, sc.method, 0, sc.pw, 0, 0,
+            OPENRAR_FILTER_DEFAULT, /*threads=*/2, /*memory_budget=*/32ULL * 1024ULL * 1024ULL,
+            prog_cb, cancel_cb, &ctx);
+        REQUIRE(rc == RAR_ERR_ABORTED);
+        REQUIRE(ctx.tripped.load());
+        REQUIRE(ctx.last_done < SINGLE_SZ);
+        REQUIRE(std::filesystem::file_size(sentinel_arc) == sentinel_orig_size);
+        std::vector<uint8_t> after_bytes(static_cast<size_t>(sentinel_orig_size));
+        FILE* f = std::fopen(sentinel_arc.string().c_str(), "rb");
+        REQUIRE(f != nullptr);
+        REQUIRE(std::fread(after_bytes.data(), 1, after_bytes.size(), f) == after_bytes.size());
+        std::fclose(f);
+        REQUIRE(after_bytes == sentinel_orig_bytes);
+        REQUIRE(count_temp_files(temp_dir) == 0);
+    }
+
+    // 2. Mid-batch cancel on a multi-file batch (non-solid MT and solid ST)
+    std::vector<std::string> batch_src_s;
+    std::vector<std::string> batch_name_s;
+    constexpr size_t PART_SZ = 4u * 1024u * 1024u;
+    for (int i = 0; i < 6; ++i) {
+        auto p = temp_dir / ("cpart_" + std::to_string(i) + ".bin");
+        write_file(p, PART_SZ, static_cast<uint32_t>(500 + i));
+        batch_src_s.push_back(p.string());
+        batch_name_s.push_back("cpart_" + std::to_string(i) + ".bin");
+    }
+    std::vector<const char*> batch_srcs;
+    std::vector<const char*> batch_names;
+    for (size_t i = 0; i < batch_src_s.size(); ++i) {
+        batch_srcs.push_back(batch_src_s[i].c_str());
+        batch_names.push_back(batch_name_s[i].c_str());
+    }
+
+    for (int solid : {0, 1}) {
+        auto fresh_arc = temp_dir / (solid ? "aborted_solid.rar" : "aborted_plain.rar");
+        CancelCtx ctx;
+        ctx.trip_at_bytes = PART_SZ;
+        int rc = openrar_archive_create_file_opts2(
+            fresh_arc.string().c_str(), batch_srcs.data(), batch_names.data(),
+            static_cast<uint32_t>(batch_srcs.size()), /*method=*/3, 0, nullptr, 0, solid,
+            OPENRAR_FILTER_DEFAULT, /*threads=*/2, /*memory_budget=*/32ULL * 1024ULL * 1024ULL,
+            prog_cb, cancel_cb, &ctx);
+        REQUIRE(rc == RAR_ERR_ABORTED);
+        REQUIRE(!std::filesystem::exists(fresh_arc));
+        REQUIRE(count_temp_files(temp_dir) == 0);
+    }
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "PASS test_create_file_opts2_cancel\n";
+}
+
 static const openrar::test::Case k_cases[] = {
     {"test_version", test_version, false},
     {"test_block_codec_roundtrip", test_block_codec_roundtrip, false},
@@ -1052,7 +1364,10 @@ static const openrar::test::Case k_cases[] = {
     {"test_archive_repair", test_archive_repair, false},
     {"test_archive_recovery_volumes", test_archive_recovery_volumes, false},
     {"test_archive_create", test_archive_create, false},
-    {"test_stateless_limits", test_stateless_limits, false}};
+    {"test_stateless_limits", test_stateless_limits, false},
+    {"test_create_file_opts2_budget_and_progress", test_create_file_opts2_budget_and_progress,
+     false},
+    {"test_create_file_opts2_cancel", test_create_file_opts2_cancel, false}};
 
 int main(int argc, char* argv[]) {
     openrar::test::route_crt_asserts_to_stderr();

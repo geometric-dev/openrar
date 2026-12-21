@@ -1061,7 +1061,7 @@ uint64_t OPENRAR_DLL_CALL openrar_abi_features(void) {
            OPENRAR_ABI_FEATURE_VOL_ENCRYPT | OPENRAR_ABI_FEATURE_REC_VOL |
            OPENRAR_ABI_FEATURE_PARALLEL_COMPRESS | OPENRAR_ABI_FEATURE_MMAP |
            OPENRAR_ABI_FEATURE_V2_STREAMING | OPENRAR_ABI_FEATURE_V2_RECOVERY |
-           OPENRAR_ABI_FEATURE_STATELESS_LIMITS;
+           OPENRAR_ABI_FEATURE_STATELESS_LIMITS | OPENRAR_ABI_FEATURE_CREATE_BUDGET;
 }
 
 void* OPENRAR_DLL_CALL openrar_alloc(size_t bytes) {
@@ -1930,6 +1930,16 @@ int OPENRAR_DLL_CALL openrar_archive_create_file_opts_mt(
     uint32_t file_count, int method, uint64_t dict_size, const char* password_utf8,
     int encrypt_headers, int solid, uint32_t filter_flags, uint32_t threads,
     openrar_progress_cb progress, openrar_cancel_cb cancel, void* user) {
+    return openrar_archive_create_file_opts2(
+        arc_path, src_paths, arc_names, file_count, method, dict_size, password_utf8,
+        encrypt_headers, solid, filter_flags, threads, /*memory_budget=*/0, progress, cancel, user);
+}
+
+int OPENRAR_DLL_CALL openrar_archive_create_file_opts2(
+    const char* arc_path, const char* const* src_paths, const char* const* arc_names,
+    uint32_t file_count, int method, uint64_t dict_size, const char* password_utf8,
+    int encrypt_headers, int solid, uint32_t filter_flags, uint32_t threads, uint64_t memory_budget,
+    openrar_progress_cb progress, openrar_cancel_cb cancel, void* user) {
     try {
         if (!arc_path || !src_paths || !arc_names || file_count == 0) {
             set_error("null argument");
@@ -1952,16 +1962,8 @@ int OPENRAR_DLL_CALL openrar_archive_create_file_opts_mt(
 
         const std::filesystem::path arc = std::filesystem::u8path(arc_path);
 
-        std::string password = password_utf8 ? password_utf8 : "";
-        openrar::compress::FilterConfig filter_cfg = filter_cfg_from_flags(filter_flags);
-
-        // Exclusive Concurrency Policy:
-        // Single files parallelize across chunks with chunk_threads = threads;
-        // Multi-file batches parallelize across files (or serial) with chunk_threads = 1.
-        unsigned file_threads = (file_count == 1) ? threads : 1;
-
-        std::vector<openrar::archive::ArchiveMutator::PreparedAdd> batch;
-        batch.reserve(file_count);
+        std::vector<openrar::archive::ArchiveMutator::BatchAddEntry> entries;
+        entries.reserve(file_count);
         for (uint32_t i = 0; i < file_count; ++i) {
             if (cancel && cancel(user)) {
                 set_error("aborted");
@@ -1981,38 +1983,53 @@ int OPENRAR_DLL_CALL openrar_archive_create_file_opts_mt(
                 return RAR_ERR_INVALID_ARG;
             }
 
-            openrar::archive::ArchiveMutator::PreparedAdd p;
-            p.entry_name = name;
-            p.src_path = std::filesystem::u8path(src_paths[i]);
+            openrar::archive::ArchiveMutator::BatchAddEntry entry;
+            entry.src_path = std::filesystem::u8path(src_paths[i]);
+            entry.entry_name = std::move(name);
             std::error_code ec;
-            if (std::filesystem::is_directory(p.src_path, ec)) {
-                if (!openrar::archive::ArchiveMutator::prepare_add_dir(p.src_path, name, p)) {
-                    set_error("cannot add directory " + std::string(src_paths[i]));
-                    return RAR_ERR_IO;
-                }
-            } else if (!openrar::archive::ArchiveMutator::prepare_add_file(
-                           p.src_path, name, method, password, p,
-                           openrar::archive::time_flags::MTIME, dict_size,
-                           /*want_streams=*/false, /*want_acl=*/false, solid != 0,
-                           /*direct_stream=*/true, filter_cfg,
-                           /*default_group=*/"", /*default_user=*/"",
-                           /*threads=*/file_threads)) {
+            const auto st = std::filesystem::status(entry.src_path, ec);
+            if (ec || !std::filesystem::exists(st)) {
                 set_error("cannot read " + std::string(src_paths[i]));
                 return RAR_ERR_IO;
             }
-            batch.push_back(std::move(p));
+            if (std::filesystem::is_directory(st)) {
+                entry.is_dir = true;
+                entry.file_size = 0;
+            } else {
+                const auto sz = std::filesystem::file_size(entry.src_path, ec);
+                if (ec) {
+                    set_error("cannot read " + std::string(src_paths[i]));
+                    return RAR_ERR_IO;
+                }
+                entry.file_size = static_cast<openrar::core::uint64>(sz);
+            }
+            entries.push_back(std::move(entry));
         }
 
-        std::function<void(size_t, const std::string&)> on_write;
+        openrar::archive::ArchiveMutator::BatchAddOptions opts;
+        opts.method = method;
+        opts.dict_size = dict_size;
+        opts.password = password_utf8 ? password_utf8 : "";
+        opts.encrypt_headers = (encrypt_headers != 0);
+        opts.solid = (solid != 0);
+        opts.threads = threads;
+        opts.memory_budget = memory_budget;
+        opts.times_mask = openrar::archive::time_flags::MTIME;
+        opts.filter_cfg = filter_cfg_from_flags(filter_flags);
         if (progress) {
-            on_write = [&](size_t idx, const std::string&) {
-                progress(user, static_cast<uint64_t>(idx + 1), static_cast<uint64_t>(file_count));
+            opts.on_progress_bytes = [progress, user](openrar::core::uint64 done,
+                                                      openrar::core::uint64 total) {
+                progress(user, done, total);
+            };
+        }
+        if (cancel) {
+            opts.is_cancelled = [cancel, user]() -> bool {
+                return cancel(user) != 0;
             };
         }
 
         std::string detail;
-        int rc = openrar::archive::ArchiveMutator::write_batch_add_ex(
-            arc, batch, {}, password, encrypt_headers != 0, on_write, solid != 0, {}, detail);
+        int rc = openrar::archive::ArchiveMutator::run_batch_add_ex(arc, entries, opts, detail);
         if (rc != RAR_OK) set_error(detail.empty() ? "create failed" : detail);
         return rc;
     } catch (const std::bad_alloc&) {

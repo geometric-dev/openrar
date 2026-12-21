@@ -4,11 +4,13 @@
 #include "../core/thread_pool.hpp"
 #include "../core/cpu.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cassert>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -1694,6 +1696,8 @@ void Compressor50::apply_pending_filter(core::uint64 up_to) {
 }
 
 bool Compressor50::write_block(bool last_block) {
+    if (cancel_cb_ && cancel_cb_(cancel_user_) != 0) return false;
+
     block_mem_.clear();
     local_out_.reset_for_block(&block_mem_);
 
@@ -1812,6 +1816,10 @@ bool Compressor50::write_block(bool last_block) {
     }
 
     packed_total_ += 2 + byte_count + data_size;
+
+    if (wrote_ok && progress_delta_cb_ && input_since_block_ > 0) {
+        progress_delta_cb_(progress_delta_user_, input_since_block_);
+    }
 
     token_seq_.clear();
     lit_bytes_.clear();
@@ -2238,10 +2246,16 @@ core::int64 Compressor50::compress(bool last_block) {
 
 bool Compressor50::compress_buffer(const core::byte* src, size_t src_size,
                                    std::vector<core::byte>& dest, int method, size_t win_size,
-                                   const FilterConfig& filter_cfg) {
+                                   const FilterConfig& filter_cfg, CancelCb cancel_cb,
+                                   void* cancel_user, ProgressDeltaCb progress_cb,
+                                   void* progress_user) {
     if (src_size == 0) {
         dest.clear();
         return true;
+    }
+    if (cancel_cb && cancel_cb(cancel_user) != 0) {
+        dest.clear();
+        return false;
     }
     dest.clear();
 
@@ -2264,6 +2278,8 @@ bool Compressor50::compress_buffer(const core::byte* src, size_t src_size,
         if (src_size <= comp_win_size + 0x400000) {
             Compressor50 packer;
             packer.begin_archive(nullptr, method, comp_win_size);
+            packer.set_cancel(cancel_cb, cancel_user);
+            packer.set_progress_delta(progress_cb, progress_user);
             packer.set_external_buffer(src, src_size);
             packer.set_memory_dest(&dest);
             if (packer.compress() < 0) {
@@ -2275,6 +2291,8 @@ bool Compressor50::compress_buffer(const core::byte* src, size_t src_size,
 
         Compressor50 packer;
         packer.init(nullptr, nullptr, method, src_size, comp_win_size);
+        packer.set_cancel(cancel_cb, cancel_user);
+        packer.set_progress_delta(progress_cb, progress_user);
         packer.mem_src_ptr_ = src;
         packer.mem_src_size_ = src_size;
         packer.mem_src_pos_ = 0;
@@ -2298,6 +2316,8 @@ bool Compressor50::compress_buffer(const core::byte* src, size_t src_size,
     } else {
         packer.init(nullptr, nullptr, method, src_size, comp_win_size);
     }
+    packer.set_cancel(cancel_cb, cancel_user);
+    packer.set_progress_delta(progress_cb, progress_user);
     packer.set_filter_config(filter_cfg);
     packer.set_active_filter(detected_filter, detected_channels, /*pretransformed=*/true);
 
@@ -2305,6 +2325,10 @@ bool Compressor50::compress_buffer(const core::byte* src, size_t src_size,
     std::vector<core::byte> filtered(src, src + src_size);
     size_t chunk_start = 0;
     while (chunk_start < src_size) {
+        if (cancel_cb && cancel_cb(cancel_user) != 0) {
+            dest.clear();
+            return false;
+        }
         size_t chunk_len = std::min<size_t>(src_size - chunk_start, max_chunk);
         if (detected_filter == FilterType::E8) {
             Filters50::encode_e8(filtered.data() + chunk_start, chunk_len, chunk_start, false);
@@ -2344,10 +2368,15 @@ bool Compressor50::compress_buffer(const core::byte* src, size_t src_size,
 bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_size,
                                             std::vector<core::byte>& dest, int method,
                                             size_t win_size, const FilterConfig& filter_cfg,
-                                            unsigned threads) {
+                                            unsigned threads, CancelCb cancel_cb, void* cancel_user,
+                                            ProgressDeltaCb progress_cb, void* progress_user) {
     if (src_size == 0) {
         dest.clear();
         return true;
+    }
+    if (cancel_cb && cancel_cb(cancel_user) != 0) {
+        dest.clear();
+        return false;
     }
     // win_size is a public parameter with no lower bound; the per-chunk seed
     // arithmetic below subtracts one from min(win_size, off), which underflows
@@ -2362,7 +2391,8 @@ bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_si
 
     // Files < 1 MiB or single-threaded execution bypass chunking
     if (eff_threads <= 1 || src_size < core::MIB) {
-        return compress_buffer(src, src_size, dest, method, win_size, filter_cfg);
+        return compress_buffer(src, src_size, dest, method, win_size, filter_cfg, cancel_cb,
+                               cancel_user, progress_cb, progress_user);
     }
 
     // Filter parity (v1.21.1): the chunked pipeline cannot honor pre-processing
@@ -2377,14 +2407,16 @@ bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_si
     if (filter_cfg.mode != FilterMode::DisableAll) {
         core::uint8 det_channels = 1;
         if (Filters50::detect_filter(src, src_size, det_channels, filter_cfg) != FilterType::None) {
-            return compress_buffer(src, src_size, dest, method, win_size, filter_cfg);
+            return compress_buffer(src, src_size, dest, method, win_size, filter_cfg, cancel_cb,
+                                   cancel_user, progress_cb, progress_user);
         }
     }
 
     size_t chunk_size = parallel_chunk_size(src_size, eff_threads);
     size_t num_chunks = (src_size + chunk_size - 1) / chunk_size;
     if (num_chunks <= 1) {
-        return compress_buffer(src, src_size, dest, method, win_size, filter_cfg);
+        return compress_buffer(src, src_size, dest, method, win_size, filter_cfg, cancel_cb,
+                               cancel_user, progress_cb, progress_user);
     }
 
     FilterConfig no_filters;
@@ -2392,6 +2424,7 @@ bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_si
 
     std::vector<std::vector<core::byte>> chunk_outputs(num_chunks);
     std::vector<char> chunk_ok(num_chunks, 0);
+    std::atomic<bool> cancelled{false};
 
     const unsigned worker_count =
         std::min<unsigned>(eff_threads, static_cast<unsigned>(num_chunks));
@@ -2399,8 +2432,28 @@ bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_si
     std::vector<std::unique_ptr<Compressor50>> free_packers;
     free_packers.reserve(worker_count);
 
+    struct ParallelCancelCtx {
+        std::atomic<bool>* cancelled;
+        CancelCb cb;
+        void* user;
+    } p_cancel{&cancelled, cancel_cb, cancel_user};
+    const CancelCb worker_cancel = [](void* u) -> int {
+        auto* ctx = static_cast<ParallelCancelCtx*>(u);
+        if (ctx->cancelled->load(std::memory_order_relaxed)) return 1;
+        if (ctx->cb && ctx->cb(ctx->user) != 0) {
+            ctx->cancelled->store(true, std::memory_order_relaxed);
+            return 1;
+        }
+        return 0;
+    };
+
     core::ThreadPool pool(worker_count);
     core::parallel_for(pool, 0, num_chunks, [&](size_t i) {
+        if (cancelled.load(std::memory_order_relaxed)) return;
+        if (cancel_cb && cancel_cb(cancel_user) != 0) {
+            cancelled.store(true, std::memory_order_relaxed);
+            return;
+        }
         std::unique_ptr<Compressor50> packer;
         {
             std::lock_guard<std::mutex> lk(packer_mu);
@@ -2422,6 +2475,8 @@ bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_si
         const size_t seed_len = (off == 0) ? 0 : std::min(win_size, off) - 1;
         const size_t worker_win = std::max<size_t>(1, std::min<size_t>(win_size, seed_len + len));
         packer->begin_archive(nullptr, method, worker_win);
+        packer->set_cancel(cancel_cb ? worker_cancel : nullptr, &p_cancel);
+        packer->set_progress_delta(progress_cb, progress_user);
         packer->set_filter_config(no_filters);
         packer->set_seeded_external_buffer(src + off - seed_len, seed_len, len);
         packer->set_memory_dest(&chunk_outputs[i]);
@@ -2434,6 +2489,10 @@ bool Compressor50::compress_buffer_parallel(const core::byte* src, size_t src_si
         }
     });
 
+    if (cancelled.load(std::memory_order_relaxed)) {
+        dest.clear();
+        return false;
+    }
     for (char ok : chunk_ok) {
         if (!ok) {
             dest.clear();

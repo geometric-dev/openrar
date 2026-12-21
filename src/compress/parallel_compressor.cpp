@@ -2,6 +2,7 @@
 #include "filters50.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <deque>
 
 namespace openrar::compress {
@@ -50,6 +51,7 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
     // Sequential fallback for 1 thread or tiny files.
     if (eff_threads_ <= 1 || file_size <= chunk_size) {
         StreamEncoder encoder(cfg_.method, cfg_.win_size, no_filters);
+        if (cfg_.cancel_cb) encoder.set_cancel(cfg_.cancel_cb, cfg_.cancel_user);
         struct FlushSinkCtx {
             const ParallelSinkFn* sink;
             core::uint64* packed_count;
@@ -128,8 +130,23 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
 
     core::ThreadPool pool(std::min<unsigned>(eff_threads_, static_cast<unsigned>(total_chunks)));
     crypto::Crc32 crc_calc;
-    core::uint64 done_bytes = 0;
+    core::uint64 completed_bytes = 0;
     core::uint64 next_chunk_to_read = 0;
+
+    struct WorkerCancelCtx {
+        std::atomic<bool>* abort_flag;
+        ParallelCancelCb cb;
+        void* user;
+    } worker_cancel_ctx{&abort_flag, cfg_.cancel_cb, cfg_.cancel_user};
+    auto worker_cancel = [](void* u) -> int {
+        auto* ctx = static_cast<WorkerCancelCtx*>(u);
+        if (ctx->abort_flag->load(std::memory_order_relaxed)) return 1;
+        if (ctx->cb && ctx->cb(ctx->user) != 0) {
+            ctx->abort_flag->store(true, std::memory_order_relaxed);
+            return 1;
+        }
+        return 0;
+    };
 
     auto acquire_job = [&]() -> std::shared_ptr<ChunkJob> {
         std::lock_guard<std::mutex> lk(mu);
@@ -154,14 +171,26 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
 
             if (wait_for_front && !in_flight.front()->ready &&
                 !abort_flag.load(std::memory_order_relaxed)) {
-                cv_ready.wait(lk, [&] {
+                auto pred = [&] {
                     return abort_flag.load(std::memory_order_relaxed) ||
                            (!in_flight.empty() && in_flight.front()->ready);
-                });
+                };
+                if (cfg_.cancel_cb) {
+                    while (!cv_ready.wait_for(lk, std::chrono::milliseconds(50), pred)) {
+                        lk.unlock();
+                        const bool cancelled = cfg_.cancel_cb(cfg_.cancel_user) != 0;
+                        lk.lock();
+                        if (cancelled) {
+                            abort_flag.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                } else {
+                    cv_ready.wait(lk, pred);
+                }
             }
 
-            if (abort_flag.load(std::memory_order_relaxed) &&
-                (!in_flight.empty() && !in_flight.front()->ready)) {
+            if (abort_flag.load(std::memory_order_relaxed)) {
                 return false;
             }
 
@@ -178,6 +207,7 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
             return false;
         }
 
+        const size_t chunk_raw_len = job_to_write->data_len();
         if (!job_to_write->compressed.empty()) {
             if (!sink_fn(job_to_write->compressed.data(), job_to_write->compressed.size())) {
                 abort_flag = true;
@@ -194,8 +224,9 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
             }
         }
 
+        completed_bytes += chunk_raw_len;
         if (cfg_.progress_cb) {
-            cfg_.progress_cb(cfg_.progress_user, done_bytes, file_size);
+            cfg_.progress_cb(cfg_.progress_user, completed_bytes, file_size);
         }
         return true;
     };
@@ -247,7 +278,6 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
             break;
         }
         crc_calc.update(job->uncompressed.data() + seed_len, len);
-        done_bytes += len;
 
         // Hand off the trailing history seed to the next chunk in memory before
         // submitting `job`, eliminating backward seeks and duplicate disk reads.
@@ -277,49 +307,50 @@ bool ParallelBlockPipeline::compress_stream(io::FileStream& src_stream, core::ui
             in_flight.push_back(job);
         }
 
-        pool.submit(
-            [job, this, no_filters, &mu, &cv_ready, &abort_flag, &captured_ex, &free_packers] {
-                std::unique_ptr<Compressor50> packer;
-                try {
-                    if (abort_flag.load(std::memory_order_relaxed)) {
-                        std::lock_guard<std::mutex> lk(mu);
-                        job->failed = true;
-                    } else {
-                        {
-                            std::lock_guard<std::mutex> lk(mu);
-                            if (!free_packers.empty()) {
-                                packer = std::move(free_packers.back());
-                                free_packers.pop_back();
-                            }
-                        }
-                        if (!packer) packer = std::make_unique<Compressor50>();
-
-                        const size_t worker_win = std::max<size_t>(
-                            1, std::min<size_t>(cfg_.win_size, job->seed_len + job->data_len()));
-                        packer->begin_archive(nullptr, cfg_.method, worker_win);
-                        packer->set_filter_config(no_filters);
-                        packer->set_seeded_external_buffer(job->uncompressed.data(), job->seed_len,
-                                                           job->data_len());
-                        packer->set_memory_dest(&job->compressed);
-                        core::int64 r = packer->compress(job->is_last);
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (r < 0) {
-                            job->failed = true;
-                            abort_flag = true;
-                        } else {
-                            job->ready = true;
-                        }
-                        free_packers.push_back(std::move(packer));
-                    }
-                } catch (...) {
+        pool.submit([job, this, no_filters, &mu, &cv_ready, &abort_flag, &captured_ex,
+                     &free_packers, worker_cancel, &worker_cancel_ctx] {
+            std::unique_ptr<Compressor50> packer;
+            try {
+                if (abort_flag.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(mu);
                     job->failed = true;
-                    abort_flag = true;
-                    if (!captured_ex) captured_ex = std::current_exception();
-                    if (packer) free_packers.push_back(std::move(packer));
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (!free_packers.empty()) {
+                            packer = std::move(free_packers.back());
+                            free_packers.pop_back();
+                        }
+                    }
+                    if (!packer) packer = std::make_unique<Compressor50>();
+
+                    const size_t worker_win = std::max<size_t>(
+                        1, std::min<size_t>(cfg_.win_size, job->seed_len + job->data_len()));
+                    packer->begin_archive(nullptr, cfg_.method, worker_win);
+                    packer->set_cancel(worker_cancel, &worker_cancel_ctx);
+                    packer->set_filter_config(no_filters);
+                    packer->set_seeded_external_buffer(job->uncompressed.data(), job->seed_len,
+                                                       job->data_len());
+                    packer->set_memory_dest(&job->compressed);
+                    core::int64 r = packer->compress(job->is_last);
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (r < 0) {
+                        job->failed = true;
+                        abort_flag = true;
+                    } else {
+                        job->ready = true;
+                    }
+                    free_packers.push_back(std::move(packer));
                 }
-                cv_ready.notify_all();
-            });
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu);
+                job->failed = true;
+                abort_flag = true;
+                if (!captured_ex) captured_ex = std::current_exception();
+                if (packer) free_packers.push_back(std::move(packer));
+            }
+            cv_ready.notify_all();
+        });
 
         ++next_chunk_to_read;
     }

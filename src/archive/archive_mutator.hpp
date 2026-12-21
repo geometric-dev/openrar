@@ -123,6 +123,74 @@ public:
 
     static constexpr size_t SPOOL_MEMORY_THRESHOLD = 16 * core::MIB; // 16 MiB
 
+    // Optional progress, cancellation, and memory-policy hooks for batch
+    // preparation and writing. Callers that need none pass nullptr.
+    struct MutatorHooks {
+        // Called incrementally as raw input bytes are consumed (delta_bytes).
+        std::function<void(core::uint64)> on_progress_bytes;
+        // Polled during prepare and write; return true to abort cleanly.
+        std::function<bool()> is_cancelled;
+        // Optional override for SPOOL_MEMORY_THRESHOLD (0 = default 16 MiB).
+        size_t spool_threshold{0};
+        // Optional upper bound on auto/default dictionary windows when
+        // dict_size is 0 or DICT_SIZE_AUTO (0 = no cap).
+        core::uint64 max_auto_dict{0};
+        // Optional hook invoked by write_batch_add_ex right after entry i's
+        // payload has been written and freed.
+        std::function<void(size_t)> on_entry_written;
+    };
+
+    // Input descriptor for the shared bounded-memory batch add pipeline.
+    struct BatchAddEntry {
+        std::filesystem::path src_path;
+        std::string entry_name;
+        bool is_dir{false};
+        bool is_symlink{false};
+        bool is_dir_target{false};
+        std::string symlink_target;
+        bool is_hardlink{false};
+        std::string hardlink_target;
+        bool is_filecopy{false};
+        std::string filecopy_target;
+        core::uint64 file_size{0};
+        bool delete_source{false};
+        io::SourceDeleteMode delete_mode{io::SourceDeleteMode::Plain};
+    };
+
+    // Options for run_batch_add_ex (shared by the CLI and the C ABI).
+    struct BatchAddOptions {
+        int method{3};
+        core::uint64 dict_size{0};
+        std::filesystem::path sfx_stub_path;
+        std::string password;
+        bool encrypt_headers{false};
+        bool solid{false};
+        unsigned threads{1};
+        // 0 = default budget (25% of physical RAM, clamped to 1..32 GiB).
+        core::uint64 memory_budget{0};
+        core::uint32 times_mask{time_flags::MTIME};
+        std::vector<core::byte> comment;
+        bool want_streams{false};
+        bool want_acl{false};
+        bool want_qo{false};
+        bool want_ams{false};
+        bool want_xattr{false};
+        compress::FilterConfig filter_cfg;
+        int max_versions{-1};
+        std::string default_group;
+        std::string default_user;
+        // Optional per-entry completion hook (e.g. CLI file-level progress).
+        std::function<void(size_t, const std::string&, core::uint64)> on_entry_prepared;
+        // Optional byte-level progress callback (cumulative done, total bytes).
+        // Serialized across worker threads; monotonically non-decreasing.
+        std::function<void(core::uint64, core::uint64)> on_progress_bytes;
+        // Optional cancellation predicate; polled during prepare and write.
+        std::function<bool()> is_cancelled;
+    };
+
+    // Default prepare memory budget: 25% of physical RAM, clamped to 1..32 GiB.
+    static core::uint64 default_batch_memory_budget();
+
     // Fully prepared payload for batch archive creation: everything the CLI
     // can compute without touching the archive file (read + CRC + compress +
     // optional per-file encryption). Parallel-safe: preparation is a pure
@@ -179,7 +247,8 @@ public:
                      bool direct_stream = false, const compress::FilterConfig& filter_cfg = {},
                      const std::string& default_group = "", const std::string& default_user = "",
                      unsigned threads = 1, compress::SolidPacker* solid_packer = nullptr,
-                     bool solid_chain_member = false, bool want_xattr = false);
+                     bool solid_chain_member = false, bool want_xattr = false,
+                     const MutatorHooks* hooks = nullptr);
 
     // v1.27: namespace policy for -ox capture. Allow-list: user.*,
     // security.*, trusted.*, com.apple.metadata.* — everything else (the
@@ -295,14 +364,23 @@ public:
     // RAR_ERR_UNSUPPORTED_FEATURE ("cannot replace entry in solid archive
     // without recompressing chain"). Refuses locked and multi-volume
     // archives the same way. detail_out is set for every non-OK return.
-    static int
-    write_batch_add_ex(const std::filesystem::path& arc_path, std::vector<PreparedAdd>& files,
-                       const std::filesystem::path& sfx_stub_path, const std::string& password,
-                       bool encrypt_headers,
-                       const std::function<void(size_t, const std::string&)>& on_write, bool solid,
-                       const std::vector<core::byte>& comment, std::string& detail_out,
-                       bool want_qo = false, bool want_ams = false,
-                       const compress::FilterConfig& filter_cfg = {}, int max_versions = -1);
+    static int write_batch_add_ex(
+        const std::filesystem::path& arc_path, std::vector<PreparedAdd>& files,
+        const std::filesystem::path& sfx_stub_path, const std::string& password,
+        bool encrypt_headers, const std::function<void(size_t, const std::string&)>& on_write,
+        bool solid, const std::vector<core::byte>& comment, std::string& detail_out,
+        bool want_qo = false, bool want_ams = false, const compress::FilterConfig& filter_cfg = {},
+        int max_versions = -1, const MutatorHooks* hooks = nullptr);
+
+    // Bounded-memory pipelined batch add shared by the CLI and the C ABI:
+    // overlaps entry preparation with sequential archive writing under a
+    // byte budget, releasing each entry's RAM as soon as it is written.
+    // Returns RAR_OK, RAR_ERR_ABORTED on cancel, or a RAR_ERR_* code with
+    // detail_out (and optional failed_index_out) populated.
+    static int run_batch_add_ex(const std::filesystem::path& arc_path,
+                                const std::vector<BatchAddEntry>& entries,
+                                const BatchAddOptions& opts, std::string& detail_out,
+                                size_t* failed_index_out = nullptr);
 
     // SFX stub upper bound: the reader locates the signature behind the stub
     // by scanning at most 4 MiB (10-sfx.md:15), so a larger module would

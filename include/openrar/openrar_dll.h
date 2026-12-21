@@ -114,6 +114,8 @@ OPENRAR_DLL_API const char* OPENRAR_DLL_CALL openrar_package_version_string(void
 #define OPENRAR_ABI_FEATURE_V2_RECOVERY (1ull << 18) // v2.0 Cauchy RS16 accelerated recovery engine
 #define OPENRAR_ABI_FEATURE_STATELESS_LIMITS                                                       \
     (1ull << 19) // bounded stateless & buffer extractions (openrar_*_limits)
+#define OPENRAR_ABI_FEATURE_CREATE_BUDGET                                                          \
+    (1ull << 20) // bounded-memory archive creation with byte progress & cancel (create_file_opts2)
 OPENRAR_DLL_API uint64_t OPENRAR_DLL_CALL openrar_abi_features(void);
 
 // ── Allocator (single heap; must pair alloc ↔ free) ─────────────────────────
@@ -608,7 +610,21 @@ OPENRAR_DLL_API int OPENRAR_DLL_CALL openrar_archive_add_files_file(const char* 
 //   password_utf8   — UTF-8 password string, or NULL / "" for no encryption.
 //   encrypt_headers — non-zero to encrypt headers (-hp; requires non-empty password).
 //   solid           — non-zero to compress entries in a solid LZ chain (-s).
-//   progress/cancel — optional callbacks covering file commit and cancellation.
+//   progress/cancel — optional callbacks: progress reports cumulative input
+//                     bytes (done, total) across both preparing and writing
+//                     (reaches (total, total) on success); cancel is polled
+//                     between blocks/chunks during compression and during
+//                     archive writes, aborting cleanly with RAR_ERR_ABORTED
+//                     while leaving arc_path untouched.
+//
+// openrar_archive_create_file_opts2 (bit 20, OPENRAR_ABI_FEATURE_CREATE_BUDGET)
+// adds an explicit memory budget:
+//   memory_budget   — maximum bytes for in-flight prepare buffers and
+//                     compression workspaces; 0 uses the library default
+//                     (25% of physical RAM, clamped to 1..32 GiB). Non-zero
+//                     values bound overlapping prepare/write memory, throttle
+//                     worker concurrency, and cap auto-selected dictionaries
+//                     (when dict_size is 0 or OPENRAR_DICT_AUTO) to fit.
 //
 // Durability: writes to arc_path + ".openrar-tmp.<pid>.<seq>", flushes, and
 // atomically replaces arc_path on completion. On abort or failure, the temp
@@ -651,6 +667,12 @@ OPENRAR_DLL_API int OPENRAR_DLL_CALL openrar_archive_create_file_opts_mt(
     const char* arc_path, const char* const* src_paths, const char* const* arc_names,
     uint32_t file_count, int method, uint64_t dict_size, const char* password_utf8,
     int encrypt_headers, int solid, uint32_t filter_flags, uint32_t threads,
+    openrar_progress_cb progress, openrar_cancel_cb cancel, void* user);
+
+OPENRAR_DLL_API int OPENRAR_DLL_CALL openrar_archive_create_file_opts2(
+    const char* arc_path, const char* const* src_paths, const char* const* arc_names,
+    uint32_t file_count, int method, uint64_t dict_size, const char* password_utf8,
+    int encrypt_headers, int solid, uint32_t filter_flags, uint32_t threads, uint64_t memory_budget,
     openrar_progress_cb progress, openrar_cancel_cb cancel, void* user);
 
 // ── Extended metadata (file-mode handles; additive) ─────────────────────────
@@ -745,7 +767,7 @@ typedef struct {
                             // strict, so a successfully opened set always has
                             // every volume scanned (1 for single-volume)
     uint64_t recovery_size; // recovery record (RR service) size in bytes, 0 if none
-        // Note: unaligned at offset 12 due to pack(1); read with memcpy on strict-alignment CPUs
+    // Note: unaligned at offset 12 due to pack(1); read with memcpy on strict-alignment CPUs
     uint32_t comment_len; // archive comment length in bytes, 0 if none
 } openrar_archive_info_t; // 24 bytes, fixed size
 #pragma pack(pop)

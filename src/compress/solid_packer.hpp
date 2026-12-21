@@ -33,7 +33,8 @@ namespace openrar::compress {
 // encrypt after pack_end; the window always holds plaintext).
 class SolidPacker {
 public:
-    SolidPacker(int method, size_t win_size) : enc_(method, win_size) {}
+    SolidPacker(int method, size_t win_size, const FilterConfig& filter_cfg = {})
+        : enc_(method, win_size, filter_cfg) {}
 
     // True once at least one file has been packed (a carried window exists).
     bool has_state() const { return has_state_; }
@@ -43,6 +44,7 @@ public:
     void set_sink(int (*cb)(void*, const core::byte*, size_t), void* user) {
         enc_.set_flush(cb, user);
     }
+    void set_cancel(int (*cb)(void*), void* user) { enc_.set_cancel(cb, user); }
 
     // One entry = pack_begin(chain_member) → pack_feed* → pack_end.
     // pack_begin returns false when the session cannot honor the requested

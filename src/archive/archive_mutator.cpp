@@ -7,6 +7,7 @@
 #include "../compress/stream_encoder.hpp"
 #include "../compress/parallel_compressor.hpp"
 #include "../core/vint.hpp"
+#include "../core/thread_pool.hpp"
 #include "../format/header_writer.hpp"
 #include "../format/header_reader.hpp"
 #include "../io/path_util.hpp"
@@ -22,9 +23,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -106,8 +109,10 @@ struct PendingTempReclaim {
 // 10,000 retained entries that is 10,000 of them (v1.41.1). The buffer is
 // sized to the request and never escapes this function.
 bool copy_stream_region(io::FileStream& src, io::FileStream& dest, core::uint64 src_offset,
-                        core::uint64 size, std::vector<core::byte>* scratch = nullptr) {
+                        core::uint64 size, std::vector<core::byte>* scratch = nullptr,
+                        const std::function<bool()>* is_cancelled = nullptr) {
     if (size == 0) return true; // nothing to seek or copy
+    if (is_cancelled && *is_cancelled && (*is_cancelled)()) return false;
     // A failed seek would silently copy from the stream's current position —
     // verbatim-garbage in the rewritten archive. Check it.
     if (!src.seek(static_cast<core::int64>(src_offset), io::SeekOrigin::Begin)) return false;
@@ -119,6 +124,7 @@ bool copy_stream_region(io::FileStream& src, io::FileStream& dest, core::uint64 
     core::uint64 remaining = size;
 
     while (remaining > 0) {
+        if (is_cancelled && *is_cancelled && (*is_cancelled)()) return false;
         size_t take =
             static_cast<size_t>(std::min(remaining, static_cast<core::uint64>(scratch->size())));
         if (src.read(scratch->data(), take) != take) return false;
@@ -1208,7 +1214,22 @@ bool ArchiveMutator::prepare_add_file(
     bool want_streams, bool want_acl, bool is_solid, bool direct_stream,
     const compress::FilterConfig& filter_cfg, const std::string& default_group,
     const std::string& default_user, unsigned threads, compress::SolidPacker* solid_packer,
-    bool solid_chain_member, bool want_xattr) {
+    bool solid_chain_member, bool want_xattr, const MutatorHooks* hooks) {
+    auto is_cancelled = [hooks]() -> bool {
+        return hooks && hooks->is_cancelled && hooks->is_cancelled();
+    };
+    auto report_progress = [hooks](core::uint64 delta) {
+        if (hooks && hooks->on_progress_bytes && delta > 0) {
+            hooks->on_progress_bytes(delta);
+        }
+    };
+    if (is_cancelled()) return false;
+
+    const size_t eff_spool_threshold =
+        (hooks && hooks->spool_threshold > 0) ? hooks->spool_threshold : SPOOL_MEMORY_THRESHOLD;
+    const core::uint64 max_auto_dict =
+        (hooks && hooks->max_auto_dict > 0) ? hooks->max_auto_dict : 0;
+
     // One stat answers both "does this exist?" and "what are its times?".
     // They were already the same syscall (fs::exists and GetFileAttributesEx /
     // ::stat bottom out in the same call), so folding them together drops a
@@ -1236,6 +1257,10 @@ bool ArchiveMutator::prepare_add_file(
     // into the header.
     core::uint64 win_size =
         compress::resolve_dict_window_size(dict_size, static_cast<core::uint32>(method));
+    if (max_auto_dict > 0 && method > 0 &&
+        (dict_size == 0 || dict_size == compress::DICT_SIZE_AUTO)) {
+        win_size = std::min(win_size, max_auto_dict);
+    }
     win_size = compress::snap_window_to_fci_grid(win_size);
     win_size = clamp_window_to_address_space(win_size);
 
@@ -1263,6 +1288,7 @@ bool ArchiveMutator::prepare_add_file(
 
         if (dict_size == compress::DICT_SIZE_AUTO && !is_solid && method > 0 && file_sz > 0) {
             win_size = compress::resolve_auto_dict(static_cast<core::uint32>(method), file_sz);
+            if (max_auto_dict > 0) win_size = std::min(win_size, max_auto_dict);
             win_size = clamp_window_to_address_space(win_size);
             bool is_np2 = (win_size & (win_size - 1)) != 0;
             fb.unp_ver = (method > 0 && (win_size > core::GIB || is_np2)) ? 1 : 0;
@@ -1283,13 +1309,15 @@ bool ArchiveMutator::prepare_add_file(
             fb.method = 0;
             fb.win_size = 0;
             src.close();
-        } else if (file_sz <= SPOOL_MEMORY_THRESHOLD) {
-            // Fast in-memory path for files <= 16 MiB
+        } else if (file_sz <= eff_spool_threshold) {
+            if (is_cancelled()) return false;
+            // Fast in-memory path for files <= eff_spool_threshold
             std::vector<core::byte> uncompressed(static_cast<size_t>(file_sz));
             if (src.read(uncompressed.data(), uncompressed.size()) != uncompressed.size()) {
                 return false;
             }
             src.close();
+            if (is_cancelled()) return false;
             crypto::Crc32 crc_calc;
             crc_calc.update(uncompressed.data(), uncompressed.size());
             crc = crc_calc.get();
@@ -1304,21 +1332,79 @@ bool ArchiveMutator::prepare_add_file(
                     // decoder's window and would desynchronize the chain.
                     // The block codec's overhead for incompressible members
                     // is a few per-mille; correctness wins.
+                    struct SolidCancelGuard {
+                        compress::SolidPacker* packer;
+                        ~SolidCancelGuard() {
+                            packer->set_sink(nullptr, nullptr);
+                            packer->set_cancel(nullptr, nullptr);
+                        }
+                    } solid_guard{solid_packer};
+                    solid_packer->set_sink(nullptr, nullptr);
+                    auto cancel_thunk = [](void* u) -> int {
+                        auto* fn = static_cast<const std::function<bool()>*>(u);
+                        return (*fn)() ? 1 : 0;
+                    };
+                    if (hooks && hooks->is_cancelled) {
+                        solid_packer->set_cancel(
+                            cancel_thunk, const_cast<std::function<bool()>*>(&hooks->is_cancelled));
+                    } else {
+                        solid_packer->set_cancel(nullptr, nullptr);
+                    }
                     comp_ok = solid_packer->pack_begin(solid_chain_member);
-                    if (comp_ok) {
-                        comp_ok = solid_packer->pack_feed(uncompressed.data(), uncompressed.size());
+                    constexpr size_t SOLID_FEED_CHUNK = 512 * core::KIB;
+                    size_t off = 0;
+                    while (comp_ok && off < uncompressed.size()) {
+                        if (is_cancelled()) {
+                            comp_ok = false;
+                            break;
+                        }
+                        const size_t take = std::min(SOLID_FEED_CHUNK, uncompressed.size() - off);
+                        comp_ok = solid_packer->pack_feed(uncompressed.data() + off, take);
+                        if (comp_ok) {
+                            off += take;
+                            report_progress(take);
+                        }
                     }
                     if (comp_ok) {
                         comp_ok = solid_packer->pack_end(&compressed_payload);
                     }
-                } else if (eff_threads > 1 && uncompressed.size() >= core::MIB) {
-                    comp_ok = compress::Compressor50::compress_buffer_parallel(
-                        uncompressed.data(), uncompressed.size(), compressed_payload, method,
-                        static_cast<size_t>(win_size), filter_cfg, eff_threads);
                 } else {
-                    comp_ok = compress::Compressor50::compress_buffer(
-                        uncompressed.data(), uncompressed.size(), compressed_payload, method,
-                        static_cast<size_t>(win_size), filter_cfg);
+                    struct CompHookCtx {
+                        const MutatorHooks* hooks;
+                        std::atomic<core::uint64> reported{0};
+                    } cctx{hooks};
+                    compress::Compressor50::CancelCb c_cb = nullptr;
+                    compress::Compressor50::ProgressDeltaCb p_cb = nullptr;
+                    if (hooks && hooks->is_cancelled) {
+                        c_cb = [](void* u) -> int {
+                            auto* ctx = static_cast<CompHookCtx*>(u);
+                            return ctx->hooks->is_cancelled() ? 1 : 0;
+                        };
+                    }
+                    if (hooks && hooks->on_progress_bytes) {
+                        p_cb = [](void* u, core::uint64 delta) {
+                            auto* ctx = static_cast<CompHookCtx*>(u);
+                            ctx->reported.fetch_add(delta, std::memory_order_relaxed);
+                            ctx->hooks->on_progress_bytes(delta);
+                        };
+                    }
+                    if (eff_threads > 1 && uncompressed.size() >= core::MIB) {
+                        comp_ok = compress::Compressor50::compress_buffer_parallel(
+                            uncompressed.data(), uncompressed.size(), compressed_payload, method,
+                            static_cast<size_t>(win_size), filter_cfg, eff_threads, c_cb, &cctx,
+                            p_cb, &cctx);
+                    } else {
+                        comp_ok = compress::Compressor50::compress_buffer(
+                            uncompressed.data(), uncompressed.size(), compressed_payload, method,
+                            static_cast<size_t>(win_size), filter_cfg, c_cb, &cctx, p_cb, &cctx);
+                    }
+                    if (!comp_ok && is_cancelled()) {
+                        return false;
+                    }
+                    const core::uint64 already = cctx.reported.load(std::memory_order_relaxed);
+                    if (file_sz > already) {
+                        report_progress(file_sz - already);
+                    }
                 }
                 if (comp_ok) {
                     if (!solid_packer && compressed_payload.size() >= uncompressed.size()) {
@@ -1333,7 +1419,11 @@ bool ArchiveMutator::prepare_add_file(
                 } else {
                     method = 0;
                 }
+            } else {
+                report_progress(file_sz);
             }
+
+            if (is_cancelled()) return false;
 
             if (!compressed_payload.empty())
                 payload_to_write = std::move(compressed_payload);
@@ -1355,12 +1445,14 @@ bool ArchiveMutator::prepare_add_file(
             if (method == 0) fb.unp_ver = 0;
 
             if (!password.empty()) {
+                if (is_cancelled()) return false;
                 if (!encrypt_file_payload(payload_to_write, fb, password)) {
                     return false;
                 }
             }
         } else {
-            // Streaming path for files > 16 MiB
+            // Streaming path for files > eff_spool_threshold
+            if (is_cancelled()) return false;
             bool do_encrypt = !password.empty();
             constexpr core::uint8 LG2_COUNT = 15;
             constexpr size_t SALT_LEN = 16;
@@ -1387,7 +1479,7 @@ bool ArchiveMutator::prepare_add_file(
                 // Uncompressed, unencrypted large file: no temp spool needed!
                 // Defer CRC32 calculation to write_batch_add_ex streaming pass.
                 // write_batch_add_ex will stream the payload directly into the archive
-                // in 1 MiB chunks while computing CRC32 on-the-fly, and back-patch the header.
+                // in chunks while computing CRC32 on-the-fly, and back-patch the header.
                 // Total I/O drops from 3x to 2x (8.0 GiB vs 12.0 GiB for a 4.0 GiB file).
                 src.close();
                 fb.pack_size = static_cast<core::int64>(file_sz);
@@ -1451,7 +1543,7 @@ bool ArchiveMutator::prepare_add_file(
                 };
 
                 crypto::Crc32 crc_calc;
-                std::vector<core::byte> read_buf(1048576);
+                std::vector<core::byte> read_buf(512 * core::KIB);
                 core::uint64 remaining = file_sz;
                 // True when the packed stream came from ParallelBlockPipeline,
                 // whose input CRC is carried in `stream_crc` and never fed to
@@ -1496,6 +1588,13 @@ bool ArchiveMutator::prepare_add_file(
                             decltype(write_spool_chunk)* writer;
                             bool ok;
                         } sctx{&write_spool_chunk, true};
+                        struct SolidSinkGuard {
+                            compress::SolidPacker* packer;
+                            ~SolidSinkGuard() {
+                                packer->set_sink(nullptr, nullptr);
+                                packer->set_cancel(nullptr, nullptr);
+                            }
+                        } sink_guard{solid_packer};
                         solid_packer->set_sink(
                             [](void* user, const core::byte* data, size_t size) -> int {
                                 auto* ctx = static_cast<SpoolSinkCtx*>(user);
@@ -1506,9 +1605,23 @@ bool ArchiveMutator::prepare_add_file(
                                 return 0;
                             },
                             &sctx);
+                        if (hooks && hooks->is_cancelled) {
+                            solid_packer->set_cancel(
+                                [](void* u) -> int {
+                                    auto* fn = static_cast<const std::function<bool()>*>(u);
+                                    return (*fn)() ? 1 : 0;
+                                },
+                                const_cast<std::function<bool()>*>(&hooks->is_cancelled));
+                        } else {
+                            solid_packer->set_cancel(nullptr, nullptr);
+                        }
                         comp_ok = solid_packer->pack_begin(solid_chain_member);
                         remaining = file_sz;
                         while (comp_ok && remaining > 0) {
+                            if (is_cancelled()) {
+                                comp_ok = false;
+                                break;
+                            }
                             size_t to_read = static_cast<size_t>(
                                 std::min<core::uint64>(remaining, read_buf.size()));
                             if (src.read(read_buf.data(), to_read) != to_read) return false;
@@ -1516,6 +1629,7 @@ bool ArchiveMutator::prepare_add_file(
                             if (!solid_packer->pack_feed(read_buf.data(), to_read) || !sctx.ok)
                                 comp_ok = false;
                             remaining -= to_read;
+                            if (comp_ok) report_progress(to_read);
                         }
                         if (comp_ok) {
                             std::vector<core::byte> sink_residual;
@@ -1529,11 +1643,33 @@ bool ArchiveMutator::prepare_add_file(
                         crc = crc_calc.get();
                     } else if (use_parallel) {
                         used_parallel = true;
+                        struct ParallelHookCtx {
+                            const MutatorHooks* hooks;
+                            core::uint64 last_done{0};
+                        } phctx{hooks};
                         compress::ParallelCompressConfig pcfg;
                         pcfg.method = method;
                         pcfg.win_size =
                             static_cast<size_t>(compress::lz_window_for_input(win_size, file_sz));
                         pcfg.threads = eff_threads;
+                        if (hooks && hooks->is_cancelled) {
+                            pcfg.cancel_cb = [](void* u) -> int {
+                                auto* ctx = static_cast<ParallelHookCtx*>(u);
+                                return ctx->hooks->is_cancelled() ? 1 : 0;
+                            };
+                            pcfg.cancel_user = &phctx;
+                        }
+                        if (hooks && hooks->on_progress_bytes) {
+                            pcfg.progress_cb = [](void* u, core::uint64 done, core::uint64) {
+                                auto* ctx = static_cast<ParallelHookCtx*>(u);
+                                if (done > ctx->last_done) {
+                                    const core::uint64 delta = done - ctx->last_done;
+                                    ctx->last_done = done;
+                                    ctx->hooks->on_progress_bytes(delta);
+                                }
+                            };
+                            pcfg.progress_user = &phctx;
+                        }
                         compress::ParallelBlockPipeline pipeline(pcfg);
                         core::uint32 stream_crc = 0;
                         core::uint64 p_pack = 0;
@@ -1542,6 +1678,9 @@ bool ArchiveMutator::prepare_add_file(
                             comp_ok = false;
                         } else {
                             crc = stream_crc;
+                            if (file_sz > phctx.last_done) {
+                                report_progress(file_sz - phctx.last_done);
+                            }
                         }
                     } else {
                         // Sequential spool path: honor the caller's filter config
@@ -1564,14 +1703,24 @@ bool ArchiveMutator::prepare_add_file(
                                 return 0;
                             },
                             &fctx);
+                        if (hooks && hooks->is_cancelled) {
+                            encoder.set_cancel(
+                                [](void* u) -> int {
+                                    auto* fn = static_cast<const std::function<bool()>*>(u);
+                                    return (*fn)() ? 1 : 0;
+                                },
+                                const_cast<std::function<bool()>*>(&hooks->is_cancelled));
+                        }
 
                         while (remaining > 0) {
+                            if (is_cancelled()) return false;
                             size_t to_read = static_cast<size_t>(
                                 std::min<core::uint64>(remaining, read_buf.size()));
                             if (src.read(read_buf.data(), to_read) != to_read) return false;
                             crc_calc.update(read_buf.data(), to_read);
                             if (!encoder.feed(read_buf.data(), to_read) || !fctx.ok) return false;
                             remaining -= to_read;
+                            report_progress(to_read);
                         }
                         std::vector<core::byte> final_chunk;
                         if (!encoder.finish(final_chunk) || !fctx.ok) return false;
@@ -1611,6 +1760,7 @@ bool ArchiveMutator::prepare_add_file(
                             spooled_pack_bytes = 0;
                             remaining = file_sz;
                             while (remaining > 0) {
+                                if (is_cancelled()) return false;
                                 size_t to_read = static_cast<size_t>(
                                     std::min<core::uint64>(remaining, read_buf.size()));
                                 if (src.read(read_buf.data(), to_read) != to_read) return false;
@@ -1640,12 +1790,14 @@ bool ArchiveMutator::prepare_add_file(
                 } else {
                     // method == 0 && do_encrypt: stream encrypt directly to spool
                     while (remaining > 0) {
+                        if (is_cancelled()) return false;
                         size_t to_read =
                             static_cast<size_t>(std::min<core::uint64>(remaining, read_buf.size()));
                         if (src.read(read_buf.data(), to_read) != to_read) return false;
                         crc_calc.update(read_buf.data(), to_read);
                         if (!write_spool_chunk(read_buf.data(), to_read)) return false;
                         remaining -= to_read;
+                        report_progress(to_read);
                     }
                     if (!enc_residual.empty()) {
                         size_t pad_need = 16 - enc_residual.size();
@@ -2147,10 +2299,24 @@ int ArchiveMutator::write_batch_add_ex(
     const std::filesystem::path& sfx_stub_path, const std::string& password, bool encrypt_headers,
     const std::function<void(size_t, const std::string&)>& on_write, bool solid,
     const std::vector<core::byte>& comment, std::string& detail_out, bool want_qo, bool want_ams,
-    const compress::FilterConfig& filter_cfg, int max_versions) {
+    const compress::FilterConfig& filter_cfg, int max_versions, const MutatorHooks* hooks) {
     if (files.empty()) {
         detail_out = "no input files";
         return RAR_ERR_INVALID_ARG;
+    }
+    const std::function<bool()>* cancel_ptr =
+        (hooks && hooks->is_cancelled) ? &hooks->is_cancelled : nullptr;
+    auto is_cancelled = [cancel_ptr]() -> bool {
+        return cancel_ptr && (*cancel_ptr)();
+    };
+    auto report_progress = [hooks](core::uint64 delta) {
+        if (hooks && hooks->on_progress_bytes && delta > 0) {
+            hooks->on_progress_bytes(delta);
+        }
+    };
+    if (is_cancelled()) {
+        detail_out = "aborted";
+        return RAR_ERR_ABORTED;
     }
     // One transfer buffer for every copy this rewrite performs (v1.41.1: the
     // per-entry copies below each allocated and page-touched their own 1 MiB).
@@ -2182,6 +2348,14 @@ int ArchiveMutator::write_batch_add_ex(
     // aborts via a throwing on_write; std::filesystem/bad_alloc can also
     // throw) still closes and removes the tmp file before propagating.
     auto body = [&]() -> int {
+        auto abort_cancelled = [&]() -> int {
+            out.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            detail_out = "aborted";
+            return RAR_ERR_ABORTED;
+        };
+        if (is_cancelled()) return abort_cancelled();
         // If SFX stub requested, copy it 64 KiB chunks before signature (no alignment gap)
         bool have_sfx = !sfx_stub_path.empty();
         if (have_sfx) {
@@ -2474,6 +2648,10 @@ int ArchiveMutator::write_batch_add_ex(
             // the same net effect one rewrite at a time). The replacement set
             // was already vetted by the solid guards above.
             for (size_t i = 0; i < entries.size(); ++i) {
+                if (is_cancelled()) {
+                    reader.close();
+                    return abort_cancelled();
+                }
                 const ArchiveEntry& entry = entries[i];
                 // Preserve RR for RecoveryWriter path — do not strip RR here; only QO is stripped per spec.
                 // RecoveryWriter will splice out old RR and recompute parity/locator itself.
@@ -2503,7 +2681,11 @@ int ArchiveMutator::write_batch_add_ex(
                     }
                     if (entry.data_size > 0) {
                         if (!copy_stream_region(reader.stream(), out, entry.data_offset,
-                                                entry.data_size, &copy_scratch)) {
+                                                entry.data_size, &copy_scratch, cancel_ptr)) {
+                            if (is_cancelled()) {
+                                reader.close();
+                                return abort_cancelled();
+                            }
                             out.close();
                             {
                                 std::error_code rm_ec;
@@ -2535,7 +2717,12 @@ int ArchiveMutator::write_batch_add_ex(
                         }
                     }
                     if (!copy_stream_region(reader.stream(), out, entry.header_offset,
-                                            entry.header_size + entry.data_size, &copy_scratch)) {
+                                            entry.header_size + entry.data_size, &copy_scratch,
+                                            cancel_ptr)) {
+                        if (is_cancelled()) {
+                            reader.close();
+                            return abort_cancelled();
+                        }
                         out.close();
                         {
                             std::error_code rm_ec;
@@ -2682,11 +2869,13 @@ int ArchiveMutator::write_batch_add_ex(
         plan.seen_compressed_entry = continue_solid_stream;
 
         for (size_t i = 0; i < files.size(); ++i) {
+            if (is_cancelled()) return abort_cancelled();
             PreparedAdd& pf = files[i];
             // entry_name is caller-owned and filled before the prepare jobs run —
             // reading it here is race-free (M4); fb/payload below are only read
             // after on_write has synchronized with the prepare job.
             if (on_write) on_write(i, pf.entry_name);
+            if (is_cancelled()) return abort_cancelled();
 
             compress::EntryPlan req;
             req.is_dir = (pf.fb.file_flags & format::FHFL_DIRECTORY) != 0;
@@ -2720,14 +2909,21 @@ int ArchiveMutator::write_batch_add_ex(
                 return RAR_ERR_IO;
             }
             if (!pf.payload.empty()) {
-                if (out.write(pf.payload.data(), pf.payload.size()) != pf.payload.size()) {
-                    out.close();
-                    {
-                        std::error_code rm_ec;
-                        std::filesystem::remove(tmp_path, rm_ec);
+                constexpr size_t WRITE_CHUNK = core::MIB;
+                size_t off = 0;
+                while (off < pf.payload.size()) {
+                    if (is_cancelled()) return abort_cancelled();
+                    const size_t take = std::min(WRITE_CHUNK, pf.payload.size() - off);
+                    if (out.write(pf.payload.data() + off, take) != take) {
+                        out.close();
+                        {
+                            std::error_code rm_ec;
+                            std::filesystem::remove(tmp_path, rm_ec);
+                        }
+                        detail_out = "payload write failed";
+                        return RAR_ERR_IO;
                     }
-                    detail_out = "payload write failed";
-                    return RAR_ERR_IO;
+                    off += take;
                 }
             } else if (!pf.spool_path.empty()) {
                 io::FileStream spool_in;
@@ -2741,8 +2937,9 @@ int ArchiveMutator::write_batch_add_ex(
                     return RAR_ERR_IO;
                 }
                 core::uint64 spool_sz = spool_in.size();
-                if (!copy_stream_region(spool_in, out, 0, spool_sz)) {
+                if (!copy_stream_region(spool_in, out, 0, spool_sz, &copy_scratch, cancel_ptr)) {
                     spool_in.close();
+                    if (is_cancelled()) return abort_cancelled();
                     out.close();
                     {
                         std::error_code rm_ec;
@@ -2787,16 +2984,39 @@ int ArchiveMutator::write_batch_add_ex(
                 }
 
                 if (stream_ok && use_parallel) {
+                    struct DirectParallelCtx {
+                        const MutatorHooks* hooks;
+                        core::uint64 last_done{0};
+                    } dpctx{hooks};
                     compress::ParallelCompressConfig pcfg;
                     pcfg.method = static_cast<int>(pf.fb.method);
                     pcfg.win_size = static_cast<size_t>(
                         compress::lz_window_for_input(pf.fb.win_size, pf.fb.unp_size));
                     pcfg.threads = pf.direct_stream_threads;
+                    if (hooks && hooks->is_cancelled) {
+                        pcfg.cancel_cb = [](void* u) -> int {
+                            auto* ctx = static_cast<DirectParallelCtx*>(u);
+                            return ctx->hooks->is_cancelled() ? 1 : 0;
+                        };
+                        pcfg.cancel_user = &dpctx;
+                    }
+                    if (hooks && hooks->on_progress_bytes) {
+                        pcfg.progress_cb = [](void* u, core::uint64 done, core::uint64) {
+                            auto* ctx = static_cast<DirectParallelCtx*>(u);
+                            if (done > ctx->last_done) {
+                                const core::uint64 delta = done - ctx->last_done;
+                                ctx->last_done = done;
+                                ctx->hooks->on_progress_bytes(delta);
+                            }
+                        };
+                        pcfg.progress_user = &dpctx;
+                    }
                     compress::ParallelBlockPipeline pipeline(pcfg);
                     core::uint32 stream_crc = 0;
                     core::uint64 p_pack = 0;
                     auto write_direct_chunk = [&](const core::byte* data, size_t size) -> bool {
                         if (size == 0) return true;
+                        if (is_cancelled()) return false;
                         if (out.write(data, size) != size) return false;
                         actual_pack_size += size;
                         return true;
@@ -2806,6 +3026,9 @@ int ArchiveMutator::write_batch_add_ex(
                         stream_ok = false;
                     } else {
                         final_crc = stream_crc;
+                        if (pf.fb.unp_size > dpctx.last_done) {
+                            report_progress(pf.fb.unp_size - dpctx.last_done);
+                        }
                     }
                 } else if (stream_ok) {
                     struct DirectFlushCtx {
@@ -2832,10 +3055,22 @@ int ArchiveMutator::write_batch_add_ex(
                             return 0;
                         },
                         &fctx);
+                    if (cancel_ptr) {
+                        encoder.set_cancel(
+                            [](void* u) -> int {
+                                auto* fn = static_cast<const std::function<bool()>*>(u);
+                                return (*fn)() ? 1 : 0;
+                            },
+                            const_cast<std::function<bool()>*>(cancel_ptr));
+                    }
 
-                    std::vector<core::byte> read_buf(1048576); // 1 MiB streaming buffer
+                    std::vector<core::byte> read_buf(512 * core::KIB);
                     core::uint64 remaining = pf.fb.unp_size;
                     while (remaining > 0) {
+                        if (is_cancelled()) {
+                            stream_ok = false;
+                            break;
+                        }
                         size_t to_read =
                             static_cast<size_t>(std::min<core::uint64>(remaining, read_buf.size()));
                         if (src_in.read(read_buf.data(), to_read) != to_read) {
@@ -2848,6 +3083,7 @@ int ArchiveMutator::write_batch_add_ex(
                             break;
                         }
                         remaining -= to_read;
+                        report_progress(to_read);
                     }
 
                     if (stream_ok) {
@@ -2869,6 +3105,7 @@ int ArchiveMutator::write_batch_add_ex(
                 src_in.close();
 
                 if (!stream_ok) {
+                    if (is_cancelled()) return abort_cancelled();
                     out.close();
                     {
                         std::error_code rm_ec;
@@ -2879,6 +3116,7 @@ int ArchiveMutator::write_batch_add_ex(
                 }
 
                 if (actual_pack_size >= pf.fb.unp_size) {
+                    if (is_cancelled()) return abort_cancelled();
                     // Store fallback: compression expanded. Truncate to orig_pos and write store-mode entry.
                     if (!out.seek(static_cast<core::int64>(orig_pos), io::SeekOrigin::Begin) ||
                         !out.truncate(orig_pos)) {
@@ -2928,8 +3166,10 @@ int ArchiveMutator::write_batch_add_ex(
                         return RAR_ERR_IO;
                     }
 
-                    if (!copy_stream_region(src_in, out, 0, pf.fb.unp_size)) {
+                    if (!copy_stream_region(src_in, out, 0, pf.fb.unp_size, &copy_scratch,
+                                            cancel_ptr)) {
                         src_in.close();
+                        if (is_cancelled()) return abort_cancelled();
                         out.close();
                         {
                             std::error_code rm_ec;
@@ -3012,12 +3252,16 @@ int ArchiveMutator::write_batch_add_ex(
                 }
                 if (pf.needs_deferred_crc) {
                     crypto::Crc32 crc_calc;
-                    std::vector<core::byte> buf(1048576); // 1 MiB streaming buffer
+                    const size_t chunk_cap = std::min<size_t>(512 * core::KIB, copy_scratch.size());
                     core::uint64 remaining = pf.fb.unp_size;
                     while (remaining > 0) {
+                        if (is_cancelled()) {
+                            src_in.close();
+                            return abort_cancelled();
+                        }
                         size_t take = static_cast<size_t>(
-                            std::min(remaining, static_cast<core::uint64>(buf.size())));
-                        if (src_in.read(buf.data(), take) != take) {
+                            std::min(remaining, static_cast<core::uint64>(chunk_cap)));
+                        if (src_in.read(copy_scratch.data(), take) != take) {
                             src_in.close();
                             out.close();
                             {
@@ -3027,7 +3271,7 @@ int ArchiveMutator::write_batch_add_ex(
                             detail_out = "source stream read failed";
                             return RAR_ERR_IO;
                         }
-                        if (out.write(buf.data(), take) != take) {
+                        if (out.write(copy_scratch.data(), take) != take) {
                             src_in.close();
                             out.close();
                             {
@@ -3037,8 +3281,9 @@ int ArchiveMutator::write_batch_add_ex(
                             detail_out = "archive write failed";
                             return RAR_ERR_IO;
                         }
-                        crc_calc.update(buf.data(), take);
+                        crc_calc.update(copy_scratch.data(), take);
                         remaining -= take;
+                        report_progress(take);
                     }
                     src_in.close();
 
@@ -3088,8 +3333,10 @@ int ArchiveMutator::write_batch_add_ex(
                         return RAR_ERR_IO;
                     }
                 } else {
-                    if (!copy_stream_region(src_in, out, 0, pf.fb.unp_size)) {
+                    if (!copy_stream_region(src_in, out, 0, pf.fb.unp_size, &copy_scratch,
+                                            cancel_ptr)) {
                         src_in.close();
+                        if (is_cancelled()) return abort_cancelled();
                         out.close();
                         {
                             std::error_code rm_ec;
@@ -3138,7 +3385,10 @@ int ArchiveMutator::write_batch_add_ex(
                 }
                 std::vector<core::byte>().swap(child.payload);
             }
+            if (hooks && hooks->on_entry_written) hooks->on_entry_written(i);
         }
+
+        if (is_cancelled()) return abort_cancelled();
 
         if (want_qo && !header_encrypt_mode && !qo_indices.empty()) {
             core::uint64 qo_header_pos = out.tell();
@@ -3263,6 +3513,8 @@ int ArchiveMutator::write_batch_add_ex(
             }
         }
 
+        if (is_cancelled()) return abort_cancelled();
+
         format::EndArcBlock eb;
         if (!format::HeaderWriter::write_end_block(out, eb, header_encrypt_mode ? &hcw : nullptr)) {
             out.close();
@@ -3274,6 +3526,8 @@ int ArchiveMutator::write_batch_add_ex(
             return RAR_ERR_IO;
         }
         out.close();
+
+        if (is_cancelled()) return abort_cancelled();
 
         // Atomically replace the archive (no pre-delete needed)
         if (!atomic_replace(tmp_path, arc_path)) {
@@ -3313,6 +3567,503 @@ bool ArchiveMutator::write_batch_add(
     return write_batch_add_ex(arc_path, files, sfx_stub_path, password, encrypt_headers, on_write,
                               solid, comment, detail, want_qo, want_ams, filter_cfg,
                               max_versions) == RAR_OK;
+}
+
+namespace {
+core::uint64 query_total_physical_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX mem_status;
+    mem_status.dwLength = sizeof(mem_status);
+    if (GlobalMemoryStatusEx(&mem_status)) {
+        return static_cast<core::uint64>(mem_status.ullTotalPhys);
+    }
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_size > 0) {
+        return static_cast<core::uint64>(pages) * static_cast<core::uint64>(page_size);
+    }
+#endif
+    return 4ULL * 1024ULL * 1024ULL * 1024ULL; // Safe fallback: 4 GiB
+}
+
+core::uint64 prepared_retained_bytes(const ArchiveMutator::PreparedAdd& p) {
+    core::uint64 total = p.payload.size();
+    for (const auto& child : p.child_services) {
+        total += child.payload.size();
+    }
+    return total;
+}
+} // namespace
+
+core::uint64 ArchiveMutator::default_batch_memory_budget() {
+    const core::uint64 total_ram = query_total_physical_memory();
+    return std::clamp<core::uint64>(total_ram / 4ULL, 1ULL << 30,
+                                    32ULL * 1024ULL * 1024ULL * 1024ULL);
+}
+
+int ArchiveMutator::run_batch_add_ex(const std::filesystem::path& arc_path,
+                                     const std::vector<BatchAddEntry>& entries,
+                                     const BatchAddOptions& opts, std::string& detail_out,
+                                     size_t* failed_index_out) {
+    if (failed_index_out) *failed_index_out = entries.size();
+    if (entries.empty()) {
+        detail_out = "no input files";
+        return RAR_ERR_INVALID_ARG;
+    }
+
+    core::uint64 total_bytes = 0;
+    core::uint64 max_file_sz = 0;
+    for (const auto& e : entries) {
+        if (!e.is_dir && !e.is_symlink && !e.is_hardlink && !e.is_filecopy) {
+            total_bytes += e.file_size;
+            if (e.file_size > max_file_sz) max_file_sz = e.file_size;
+        }
+    }
+
+    std::mutex cb_mu;
+    core::uint64 reported_done = 0;
+    bool reported_any = false;
+    std::atomic<bool> aborted_by_cancel{false};
+
+    auto check_cancelled = [&]() -> bool {
+        if (aborted_by_cancel.load(std::memory_order_relaxed)) return true;
+        if (!opts.is_cancelled) return false;
+        std::lock_guard<std::mutex> lk(cb_mu);
+        if (aborted_by_cancel.load(std::memory_order_relaxed)) return true;
+        if (opts.is_cancelled()) {
+            aborted_by_cancel.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    };
+
+    auto report_delta = [&](core::uint64 delta) {
+        if (!opts.on_progress_bytes || delta == 0) return;
+        if (aborted_by_cancel.load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> lk(cb_mu);
+        if (aborted_by_cancel.load(std::memory_order_relaxed)) return;
+        reported_done = std::min(total_bytes, reported_done + delta);
+        reported_any = true;
+        opts.on_progress_bytes(reported_done, total_bytes);
+    };
+
+    auto emit_final_progress = [&]() {
+        if (!opts.on_progress_bytes) return;
+        if (aborted_by_cancel.load(std::memory_order_relaxed)) return;
+        std::lock_guard<std::mutex> lk(cb_mu);
+        if (!reported_any || reported_done < total_bytes) {
+            reported_done = total_bytes;
+            reported_any = true;
+            opts.on_progress_bytes(total_bytes, total_bytes);
+        }
+    };
+
+    if (check_cancelled()) {
+        detail_out = "aborted";
+        return RAR_ERR_ABORTED;
+    }
+
+    const core::uint64 prepare_budget =
+        opts.memory_budget > 0 ? opts.memory_budget : default_batch_memory_budget();
+
+    size_t eff_spool_threshold = SPOOL_MEMORY_THRESHOLD;
+    if (opts.memory_budget > 0) {
+        eff_spool_threshold = static_cast<size_t>(std::min<core::uint64>(
+            SPOOL_MEMORY_THRESHOLD, std::max<core::uint64>(core::MIB, opts.memory_budget / 4ULL)));
+    }
+
+    core::uint64 max_auto_dict = 0;
+    if (opts.memory_budget > 0 && opts.method > 0 &&
+        (opts.dict_size == 0 || opts.dict_size == compress::DICT_SIZE_AUTO)) {
+        core::uint64 cap = 0x20000ULL;
+        constexpr core::uint64 MAX_AUTO_CAP = 32ULL * core::GIB;
+        while (cap < MAX_AUTO_CAP) {
+            const core::uint64 next = cap << 1;
+            if (next * 5ULL + (6ULL * core::MIB) > opts.memory_budget) break;
+            cap = next;
+        }
+        max_auto_dict = cap;
+    }
+
+    core::uint64 max_in_mem_file_sz = 0;
+    for (const auto& e : entries) {
+        if (!e.is_dir && !e.is_symlink && !e.is_hardlink && !e.is_filecopy &&
+            e.file_size <= eff_spool_threshold && e.file_size > max_in_mem_file_sz) {
+            max_in_mem_file_sz = e.file_size;
+        }
+    }
+
+    core::uint64 eff_dict = 0;
+    if (opts.dict_size == compress::DICT_SIZE_AUTO) {
+        eff_dict = compress::resolve_auto_dict(static_cast<core::uint32>(opts.method), max_file_sz);
+    } else {
+        eff_dict = compress::resolve_dict_window_size(
+            opts.dict_size, static_cast<core::uint32>(opts.method),
+            (opts.dict_size == 0 && !opts.solid) ? max_file_sz : 0);
+    }
+    if (max_auto_dict > 0 && opts.method > 0) {
+        eff_dict = std::min(eff_dict, max_auto_dict);
+    }
+    eff_dict = clamp_window_to_address_space(compress::snap_window_to_fci_grid(eff_dict));
+
+    unsigned threads = opts.threads == 0 ? core::hardware_thread_hint() : opts.threads;
+    if (threads == 0) threads = 1;
+    if (opts.solid) {
+        threads = 1;
+    }
+
+    // Dynamic concurrency throttling under tight budgets or large dictionaries.
+    core::uint64 per_worker_mem = 2ULL * core::MIB;
+    if (opts.method > 0) {
+        if (entries.size() == 1 && max_file_sz > eff_spool_threshold) {
+            per_worker_mem = (eff_dict * 6ULL) + (16ULL * core::MIB);
+        } else if (max_in_mem_file_sz > 0) {
+            per_worker_mem = (eff_dict * 4ULL) + (2ULL * core::MIB) + (max_in_mem_file_sz * 2ULL);
+        } else {
+            per_worker_mem = (eff_dict * 5ULL) + (6ULL * core::MIB);
+        }
+    } else {
+        per_worker_mem = std::max<core::uint64>(2ULL * core::MIB, max_in_mem_file_sz);
+    }
+    if (opts.memory_budget > 0 || eff_dict > 32ULL * core::MIB) {
+        const unsigned max_safe_threads = static_cast<unsigned>(
+            std::max<core::uint64>(1, prepare_budget / std::max<core::uint64>(1, per_worker_mem)));
+        threads = std::min(threads, max_safe_threads);
+    }
+
+    MutatorHooks base_hooks;
+    if (opts.on_progress_bytes) base_hooks.on_progress_bytes = report_delta;
+    if (opts.is_cancelled) base_hooks.is_cancelled = check_cancelled;
+    base_hooks.spool_threshold = eff_spool_threshold;
+    base_hooks.max_auto_dict = max_auto_dict;
+
+    std::vector<PreparedAdd> prepared(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        prepared[i].entry_name = entries[i].entry_name;
+        prepared[i].src_path = entries[i].src_path;
+    }
+
+    auto prepare_one = [&](size_t i, bool direct_stream, unsigned inner_threads,
+                           compress::SolidPacker* sp, bool chain_member) -> bool {
+        const BatchAddEntry& e = entries[i];
+        bool okv = false;
+        try {
+            if (e.is_hardlink) {
+                okv = prepare_add_hardlink(e.src_path, e.entry_name, e.hardlink_target, prepared[i],
+                                           opts.times_mask, opts.want_acl, opts.default_group,
+                                           opts.default_user);
+            } else if (e.is_filecopy) {
+                okv = prepare_add_filecopy(e.src_path, e.entry_name, e.filecopy_target, prepared[i],
+                                           opts.times_mask, opts.default_group, opts.default_user,
+                                           opts.want_xattr);
+            } else if (e.is_symlink) {
+                okv = prepare_add_symlink(e.src_path, e.entry_name, e.symlink_target,
+                                          e.is_dir_target, prepared[i], opts.times_mask,
+                                          opts.want_acl, opts.default_group, opts.default_user);
+            } else if (e.is_dir) {
+                okv = prepare_add_dir(e.src_path, e.entry_name, prepared[i], opts.times_mask,
+                                      opts.want_acl, opts.default_group, opts.default_user,
+                                      opts.want_xattr);
+            } else {
+                okv = prepare_add_file(
+                    e.src_path, e.entry_name, opts.method, opts.password, prepared[i],
+                    opts.times_mask, opts.dict_size, opts.want_streams, opts.want_acl, opts.solid,
+                    direct_stream, opts.filter_cfg, opts.default_group, opts.default_user,
+                    inner_threads, sp, chain_member, opts.want_xattr, &base_hooks);
+            }
+        } catch (...) {
+            okv = false;
+        }
+        if (okv) {
+            prepared[i].delete_source = e.delete_source;
+            prepared[i].delete_mode = e.delete_mode;
+            if (opts.on_entry_prepared) {
+                opts.on_entry_prepared(i, e.entry_name, e.file_size);
+            }
+        }
+        return okv;
+    };
+
+    // Single entry: skip pool and pipeline overhead and prepare inline.
+    if (entries.size() == 1) {
+        if (!prepare_one(0, /*direct_stream=*/true, threads, nullptr, false)) {
+            if (check_cancelled()) {
+                detail_out = "aborted";
+                return RAR_ERR_ABORTED;
+            }
+            if (failed_index_out) *failed_index_out = 0;
+            detail_out = "cannot read " + io::u8_str(entries[0].src_path);
+            return RAR_ERR_IO;
+        }
+        int rc = write_batch_add_ex(arc_path, prepared, opts.sfx_stub_path, opts.password,
+                                    opts.encrypt_headers, {}, opts.solid, opts.comment, detail_out,
+                                    opts.want_qo, opts.want_ams, opts.filter_cfg, opts.max_versions,
+                                    &base_hooks);
+        if (rc == RAR_OK) emit_final_progress();
+        return rc;
+    }
+
+    // Build compression plan for solid chain membership and workspace sizing.
+    std::vector<compress::EntryPlan> plan_reqs;
+    plan_reqs.reserve(entries.size());
+    for (const auto& e : entries) {
+        compress::EntryPlan ep;
+        ep.is_dir = e.is_dir || e.is_symlink || e.is_hardlink || e.is_filecopy;
+        ep.is_filecopy_ref = e.is_filecopy;
+        ep.method = ep.is_dir ? 0 : static_cast<core::uint32>(opts.method);
+        ep.raw_size = e.file_size;
+        plan_reqs.push_back(ep);
+    }
+    const core::uint64 plan_dict =
+        (max_auto_dict > 0 && opts.dict_size == 0) ? max_auto_dict : opts.dict_size;
+    auto comp_plan = compress::CompressPlan::plan_entries(
+        plan_reqs, opts.solid, static_cast<core::uint32>(opts.method), plan_dict);
+
+    std::unique_ptr<compress::SolidPacker> solid_packer;
+    std::vector<char> solid_chain_member(entries.size(), 0);
+    core::uint64 solid_win = 0;
+    if (opts.solid && opts.method > 0) {
+        core::uint64 solid_dict =
+            (opts.dict_size == compress::DICT_SIZE_AUTO)
+                ? compress::resolve_auto_dict(static_cast<core::uint32>(opts.method), total_bytes)
+                : eff_dict;
+        if (max_auto_dict > 0) solid_dict = std::min(solid_dict, max_auto_dict);
+        solid_dict = clamp_window_to_address_space(compress::snap_window_to_fci_grid(solid_dict));
+        solid_win = compress::lz_window_for_input(solid_dict, total_bytes);
+        solid_packer = std::make_unique<compress::SolidPacker>(
+            opts.method, static_cast<size_t>(solid_win), opts.filter_cfg);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            solid_chain_member[i] = comp_plan.entries[i].is_solid_chain ? 1 : 0;
+        }
+    }
+
+    core::uint64 pipeline_budget = prepare_budget;
+    if (solid_packer) {
+        const core::uint64 solid_ws = (solid_win * 5ULL) + (6ULL * core::MIB);
+        pipeline_budget = (prepare_budget > solid_ws) ? (prepare_budget - solid_ws) : core::MIB;
+    }
+
+    size_t large_files = 0;
+    for (const auto& e : entries) {
+        if (!e.is_dir && !e.is_symlink && !e.is_hardlink && !e.is_filecopy &&
+            e.file_size >= core::MIB) {
+            ++large_files;
+        }
+    }
+    const size_t active_large =
+        std::max<size_t>(1, std::min<size_t>(large_files ? large_files : entries.size(), threads));
+    unsigned base_inner_threads =
+        (!opts.solid && threads > 1)
+            ? static_cast<unsigned>((threads + active_large - 1) / active_large)
+            : 1u;
+    if (opts.memory_budget > 0 && opts.method > 0 && base_inner_threads > 1) {
+        const core::uint64 chunk_worker_mem = (eff_dict * 6ULL) + (16ULL * core::MIB);
+        const unsigned max_inner =
+            static_cast<unsigned>(std::max<core::uint64>(1, prepare_budget / chunk_worker_mem));
+        base_inner_threads = std::min(base_inner_threads, max_inner);
+    }
+
+    const bool use_direct_stream = (!opts.solid && threads == 1);
+
+    // Shared pipeline state: FIFO admission gate + two-stage byte budget
+    // (prepare hold shrinks to actual retained payload once prepare finishes,
+    // and is fully released once the writer writes and frees the payload).
+    struct Pipeline {
+        std::mutex mu;
+        std::condition_variable cv;
+        size_t admit_head{0};
+        core::uint64 budget{0};
+        std::vector<core::uint64> holds;
+        std::vector<char> done;
+        std::vector<char> ok;
+        bool aborting{false};
+    } pl;
+    pl.budget = pipeline_budget;
+    pl.holds.assign(entries.size(), 0);
+    pl.done.assign(entries.size(), 0);
+    pl.ok.assign(entries.size(), 0);
+
+    core::ThreadPool pool(threads);
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const BatchAddEntry& e = entries[i];
+        core::uint64 est_hold = 1;
+        if (!e.is_dir && !e.is_symlink && !e.is_hardlink && !e.is_filecopy) {
+            if (solid_packer) {
+                est_hold = (e.file_size <= eff_spool_threshold)
+                               ? std::max<core::uint64>(1, e.file_size * 2ULL)
+                               : (2ULL * core::MIB);
+            } else if (opts.method == 0) {
+                est_hold = (e.file_size <= eff_spool_threshold)
+                               ? std::max<core::uint64>(1, e.file_size)
+                               : (2ULL * core::MIB);
+            } else {
+                core::uint64 entry_win =
+                    (i < comp_plan.entries.size() && comp_plan.entries[i].dict_size > 0)
+                        ? comp_plan.entries[i].dict_size
+                        : eff_dict;
+                if (max_auto_dict > 0) entry_win = std::min(entry_win, max_auto_dict);
+                if (e.file_size <= eff_spool_threshold) {
+                    est_hold = (entry_win * 4ULL) + (2ULL * core::MIB) + (e.file_size * 2ULL);
+                } else {
+                    est_hold = (entry_win * 5ULL) + (6ULL * core::MIB);
+                }
+            }
+        }
+        const core::uint64 hold =
+            std::max<core::uint64>(1, std::min<core::uint64>(est_hold, pipeline_budget));
+
+        pool.submit([&pl, &prepared, &prepare_one, &check_cancelled, i, hold, use_direct_stream,
+                     base_inner_threads, sp = solid_packer.get(),
+                     chain = solid_chain_member[i] != 0] {
+            std::unique_lock<std::mutex> lk(pl.mu);
+            pl.cv.wait(lk, [&] { return pl.aborting || pl.admit_head == i; });
+            if (pl.aborting) {
+                pl.done[i] = 1;
+            } else {
+                pl.holds[i] = hold;
+                pl.cv.wait(lk, [&] { return pl.aborting || pl.budget >= hold; });
+                if (pl.aborting) {
+                    pl.holds[i] = 0;
+                    pl.done[i] = 1;
+                } else {
+                    pl.budget -= hold;
+                    pl.admit_head = i + 1;
+                    lk.unlock();
+                    pl.cv.notify_all();
+
+                    const bool okv =
+                        !check_cancelled() &&
+                        prepare_one(i, use_direct_stream, base_inner_threads, sp, chain);
+                    const bool was_cancelled = !okv && check_cancelled();
+
+                    const core::uint64 retained =
+                        okv ? std::min<core::uint64>(
+                                  hold,
+                                  std::max<core::uint64>(1, prepared_retained_bytes(prepared[i])))
+                            : 0;
+
+                    lk.lock();
+                    if (was_cancelled) {
+                        pl.aborting = true;
+                    }
+                    if (pl.holds[i] > retained) {
+                        pl.budget += (pl.holds[i] - retained);
+                        pl.holds[i] = retained;
+                    }
+                    pl.ok[i] = okv ? 1 : 0;
+                    pl.done[i] = 1;
+                }
+            }
+            lk.unlock();
+            pl.cv.notify_all();
+        });
+    }
+
+    struct PrepareFailed {
+        size_t index;
+        bool cancelled;
+    };
+    size_t failed_index = entries.size();
+    auto on_write = [&](size_t i, const std::string&) {
+        std::unique_lock<std::mutex> lk(pl.mu);
+        if (opts.is_cancelled) {
+            while (!pl.cv.wait_for(lk, std::chrono::milliseconds(50),
+                                   [&] { return pl.done[i] || pl.aborting; })) {
+                lk.unlock();
+                const bool c = check_cancelled();
+                lk.lock();
+                if (c) {
+                    pl.aborting = true;
+                    break;
+                }
+            }
+        } else {
+            pl.cv.wait(lk, [&] { return pl.done[i] || pl.aborting; });
+        }
+        if (pl.aborting) {
+            const bool c = aborted_by_cancel.load(std::memory_order_relaxed);
+            failed_index = std::min(failed_index, i);
+            lk.unlock();
+            pl.cv.notify_all();
+            throw PrepareFailed{i, c};
+        }
+        if (!pl.ok[i]) {
+            pl.aborting = true;
+            failed_index = i;
+            const bool c = aborted_by_cancel.load(std::memory_order_relaxed);
+            lk.unlock();
+            pl.cv.notify_all();
+            throw PrepareFailed{i, c};
+        }
+    };
+
+    MutatorHooks write_hooks = base_hooks;
+    write_hooks.on_entry_written = [&](size_t i) {
+        {
+            std::lock_guard<std::mutex> lk(pl.mu);
+            pl.budget += pl.holds[i];
+            pl.holds[i] = 0;
+        }
+        pl.cv.notify_all();
+    };
+
+    auto drain_pipeline = [&pl] {
+        {
+            std::lock_guard<std::mutex> lk(pl.mu);
+            pl.aborting = true;
+            for (auto& h : pl.holds) {
+                pl.budget += h;
+                h = 0;
+            }
+        }
+        pl.cv.notify_all();
+        std::unique_lock<std::mutex> lk(pl.mu);
+        pl.cv.wait(lk, [&] {
+            for (char d : pl.done) {
+                if (!d) return false;
+            }
+            return true;
+        });
+    };
+
+    int rc = RAR_ERR_IO;
+    try {
+        rc = write_batch_add_ex(arc_path, prepared, opts.sfx_stub_path, opts.password,
+                                opts.encrypt_headers, on_write, opts.solid, opts.comment,
+                                detail_out, opts.want_qo, opts.want_ams, opts.filter_cfg,
+                                opts.max_versions, &write_hooks);
+    } catch (const PrepareFailed& pf) {
+        if (pf.cancelled || aborted_by_cancel.load(std::memory_order_relaxed)) {
+            detail_out = "aborted";
+            rc = RAR_ERR_ABORTED;
+        } else {
+            if (failed_index_out) *failed_index_out = failed_index;
+            if (failed_index < entries.size()) {
+                detail_out = "cannot read " + io::u8_str(entries[failed_index].src_path);
+            } else {
+                detail_out = "prepare failed";
+            }
+            rc = RAR_ERR_IO;
+        }
+    } catch (...) {
+        drain_pipeline();
+        throw;
+    }
+    drain_pipeline();
+
+    if (rc != RAR_OK && aborted_by_cancel.load(std::memory_order_relaxed)) {
+        detail_out = "aborted";
+        return RAR_ERR_ABORTED;
+    }
+    if (rc != RAR_OK && failed_index < entries.size() && failed_index_out) {
+        *failed_index_out = failed_index;
+    }
+    if (rc == RAR_OK) {
+        emit_final_progress();
+    }
+    return rc;
 }
 
 static bool add_or_move_file(const std::filesystem::path& arc_path,

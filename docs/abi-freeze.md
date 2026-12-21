@@ -119,7 +119,7 @@ table, minus OK/PARTIAL_OK which are never thrown as errors).
 ## 5. Feature-bit registry (`openrar_abi_features()`, openrar_dll.h:72–112)
 
 Bits are assigned ONLY when the gated exports ship; the next free slot is
-**bit 19**. No speculative reservations. Parity between the registry and
+**bit 21**. No speculative reservations. Parity between the registry and
 `openrar_abi_features()`'s returned mask is machine-checked
 (`abi_layout_tests`, test 3).
 
@@ -145,13 +145,14 @@ Bits are assigned ONLY when the gated exports ship; the next free slot is
 | 17 | V2_STREAMING | v2.0.0 |
 | 18 | V2_RECOVERY | v2.0.0 |
 | 19 | STATELESS_LIMITS | v2.0.2 |
-| 20+ | free (next assignment order: 20) | — |
+| 20 | CREATE_BUDGET | additive (`openrar_archive_create_file_opts2`) |
+| 21+ | free (next assignment order: 21) | — |
 
 Reserve convention (openrar_dll.h:86–88): future open-time options ship as a
 new `_ex` open export behind a new bit — never as signature changes to
 `openrar_archive_open_file`.
 
-## 6. Export list (65 symbols)
+## 6. Export list (66 symbols)
 
 The canonical, per-symbol list lives in `tools/abi_exports_canonical.txt`
 (one symbol per line, sorted) — regenerated ONLY by
@@ -192,8 +193,8 @@ changes). Families, with since-versions:
   the non-disableable floors are documented in §8).
 - **Mutation (2):** `openrar_archive_delete_entries_file`,
   `openrar_archive_add_files_file`.
-- **Creation (4):** `openrar_archive_create_file`, `_ex`, `_opts`,
-  `_opts_mt`.
+- **Creation (5):** `openrar_archive_create_file`, `_ex`, `_opts`,
+  `_opts_mt`, `_opts2` (bit 20).
 - **Extended metadata (6):** `openrar_archive_handle_entry_ex`,
   `openrar_archive_entry_ex_free`, `openrar_archive_handle_entry_owner`,
   `openrar_archive_entry_owner_free`, `openrar_archive_handle_info`,

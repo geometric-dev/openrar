@@ -1889,32 +1889,6 @@ static CdcFingerprintResult fingerprint_file_cdc(const std::filesystem::path& p,
     return CdcFingerprintResult::Ok;
 }
 
-static core::uint64 get_total_physical_memory() {
-#if defined(_WIN32)
-    MEMORYSTATUSEX mem_status;
-    mem_status.dwLength = sizeof(mem_status);
-    if (GlobalMemoryStatusEx(&mem_status)) {
-        return static_cast<core::uint64>(mem_status.ullTotalPhys);
-    }
-#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
-    long pages = sysconf(_SC_PHYS_PAGES);
-    long page_size = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page_size > 0) {
-        return static_cast<core::uint64>(pages) * static_cast<core::uint64>(page_size);
-    }
-#endif
-    return 4ULL * 1024ULL * 1024ULL * 1024ULL; // Safe fallback: 4 GiB
-}
-
-// Parallel batch add: prepare every file on the pool (read + CRC + compress +
-// optional encrypt), then write the archive in queue order on the calling
-// thread. write_batch_add's on_write hook blocks until that entry's prepare
-// has finished, so output bytes match the serial path exactly while
-// compression overlaps disk writes. Memory stays bounded by prepare_budget:
-// a job may only begin once its bytes are available, and the charge is
-// released when the entry's payload reaches the archive — preparing ahead of
-// the writer can never accumulate the whole batch in RAM. Any prepare or
-// write failure aborts before the archive is replaced (all-or-nothing).
 // v1.30 M2.5 (-tl/-tk): the archive-mtime policy applied by a/u/f on close
 // (README contract). Policy: 1 keep-original, 2 set YYYYMMDDHHMMSS (UTC),
 // 3 newest stored file.
@@ -1991,327 +1965,57 @@ static int run_batch_add(const std::string& arc_path, const std::vector<PendingF
         arc_existed ? std::filesystem::last_write_time(arc_path)
                     : std::filesystem::file_time_type{};
 
-    const core::uint64 total_ram = get_total_physical_memory();
-    const core::uint64 prepare_budget = std::clamp<core::uint64>(
-        total_ram / 4, 1ULL << 30, 32ULL * 1024ULL * 1024ULL * 1024ULL); // 25% of RAM, 1-32 GiB
-    if (solid) {
-        threads = 1;
-    }
-
-    // Dynamic concurrency throttling for large dictionaries:
-    // If dictionary size W > 32 MiB, Compressor50's ~5W footprint requires clamping
-    // max worker threads to prevent exceeding prepare_budget and exhausting RAM.
-    core::uint64 eff_dict = 0;
-    if (dict_size == compress::DICT_SIZE_AUTO) {
-        core::uint64 max_file_sz = 0;
-        for (const auto& q : queue) {
-            if (!q.is_dir && !q.is_symlink && !q.is_hardlink && !q.is_filecopy &&
-                q.file_size > max_file_sz) {
-                max_file_sz = q.file_size;
-            }
-        }
-        eff_dict = compress::resolve_auto_dict(static_cast<core::uint32>(method), max_file_sz);
-    } else {
-        eff_dict = resolve_effective_dict_size(dict_size, method);
-    }
-    if (eff_dict > 32ULL * 1024ULL * 1024ULL) {
-        core::uint64 per_thread_mem = (eff_dict * 5) + (6ULL * 1024ULL * 1024ULL);
-        unsigned max_safe_threads =
-            static_cast<unsigned>(std::max<core::uint64>(1, prepare_budget / per_thread_mem));
-        threads = std::min(threads, max_safe_threads);
-    }
-
-    std::vector<archive::ArchiveMutator::PreparedAdd> prepared(queue.size());
-    // entry_name/src_path are caller-owned identity fields: fill them before
-    // any prepare job runs. prepare_add_* never writes them, so the writer
-    // thread can read them while a prepare is still in flight without a data
-    // race (sweep finding M4).
-    for (size_t i = 0; i < queue.size(); ++i) {
-        prepared[i].entry_name = queue[i].entry_name;
-        prepared[i].src_path = queue[i].src_path;
-    }
-
-    // Single file: nothing to overlap, so skip the pool and pipeline entirely
-    // (no thread spawn, no handoff) and prepare inline. Semantics match the
-    // pipelined path: prepare failure reports the entry and writes nothing;
-    // a write failure exits non-zero without a per-file line.
-    if (queue.size() == 1) {
-        bool okv = false;
-        try {
-            if (queue[0].is_hardlink)
-                okv = archive::ArchiveMutator::prepare_add_hardlink(
-                    queue[0].src_path, queue[0].entry_name, queue[0].hardlink_target, prepared[0],
-                    times_mask, want_acl, default_group, default_user);
-            else if (queue[0].is_filecopy)
-                okv = archive::ArchiveMutator::prepare_add_filecopy(
-                    queue[0].src_path, queue[0].entry_name, queue[0].filecopy_target, prepared[0],
-                    times_mask, default_group, default_user, want_xattr);
-            else if (queue[0].is_symlink)
-                okv = archive::ArchiveMutator::prepare_add_symlink(
-                    queue[0].src_path, queue[0].entry_name, queue[0].symlink_target,
-                    queue[0].is_dir_target, prepared[0], times_mask, want_acl, default_group,
-                    default_user);
-            else if (queue[0].is_dir)
-                okv = archive::ArchiveMutator::prepare_add_dir(
-                    queue[0].src_path, queue[0].entry_name, prepared[0], times_mask, want_acl,
-                    default_group, default_user, want_xattr);
-            else
-                okv = archive::ArchiveMutator::prepare_add_file(
-                    queue[0].src_path, queue[0].entry_name, method, password, prepared[0],
-                    times_mask, dict_size, want_stm, want_acl, solid, /*direct_stream=*/true,
-                    filter_cfg, default_group, default_user, /*threads=*/threads, nullptr, false,
-                    want_xattr);
-        } catch (...) {
-            okv = false;
-        }
-        if (!okv) {
-            if (err_name) *err_name = queue[0].entry_name;
-            if (announce && !g_quiet_mode && !is_vt_supported()) {
-                std::cout << "Adding    " << sanitize_for_display(queue[0].entry_name)
-                          << " ... FAILED\n";
-            }
-            return EXIT_FATAL;
-        }
-        prepared[0].delete_source = delete_source || g_delete_sources;
-        prepared[0].delete_mode = g_src_delete_mode;
-        g_prog.note_file_done(queue[0].entry_name, queue[0].file_size);
-        if (!archive::ArchiveMutator::write_batch_add(
-                arc_path, prepared, sfx_stub, password, encrypt_headers, {}, solid,
-                comment ? *comment : std::vector<core::byte>(), want_qo, want_ams, filter_cfg,
-                max_versions)) {
-            return EXIT_FATAL;
-        }
-        if (announce && !g_quiet_mode && !is_vt_supported()) {
-            std::cout << "Adding    " << sanitize_for_display(queue[0].entry_name) << " ... OK\n";
-        }
-        if (g_arc_mtime_policy != 0) apply_archive_mtime_policy(arc_path, pre_mtime);
-        return 0;
-    }
-
-    // Shared pipeline state. One mutex/cv pair drives both the FIFO admission
-    // gate and completion tracking; every wait has an aborting escape so a
-    // failed batch always drains without deadlock.
-    struct Pipeline {
-        std::mutex mu;
-        std::condition_variable cv;
-        size_t admit_head = 0; // FIFO: only this index may charge bytes
-        core::uint64 budget = 0;
-        std::vector<core::uint64> holds; // bytes charged per entry (0 = released)
-        std::vector<char> done, ok;
-        bool aborting = false;
-    } pl;
-    pl.budget = prepare_budget;
-    pl.holds.assign(queue.size(), 0);
-    pl.done.assign(queue.size(), 0);
-    pl.ok.assign(queue.size(), 0);
-
-    // Build compression and execution plan to determine per-entry workspace estimates.
-    std::vector<compress::EntryPlan> plan_reqs;
-    plan_reqs.reserve(queue.size());
+    std::vector<archive::ArchiveMutator::BatchAddEntry> entries;
+    entries.reserve(queue.size());
     for (const auto& q : queue) {
-        compress::EntryPlan ep;
-        // FILECOPY references carry no data area: estimate them like dirs so
-        // no compression workspace is budgeted for the reference.
-        ep.is_dir = q.is_dir || q.is_symlink || q.is_hardlink || q.is_filecopy;
-        // Same chain semantics the writer will re-plan from fb.redir_type:
-        // the prepare-side chain membership (which drives the solid packer's
-        // window carry) must agree with the header bits the writer emits.
-        ep.is_filecopy_ref = q.is_filecopy;
-        ep.method = ep.is_dir ? 0 : static_cast<uint32_t>(method);
-        ep.raw_size = q.file_size;
-        plan_reqs.push_back(ep);
-    }
-    auto comp_plan = compress::CompressPlan::plan_entries(plan_reqs, solid, method, dict_size);
-    auto exec_plan = compress::ExecutionPlan::from_compress_plan(comp_plan);
-
-    // Solid-window session (v1.26 M2b): multi-file solid batches pack
-    // through ONE shared packer so each entry's stream may reference the
-    // previous members' bytes — the write side finally mirrors the decoder's
-    // solid carry. Sequential by construction: solid forces threads = 1 and
-    // the pipeline admits jobs strictly in queue order. The window is the
-    // snapped FCI-grid value prepare_add_file records in the headers, so
-    // packer and headers agree exactly. Single-file adds keep the
-    // direct-stream path (nothing to carry from).
-    std::unique_ptr<compress::SolidPacker> solid_packer;
-    std::vector<char> solid_chain_member(queue.size(), 0);
-    if (solid && queue.size() > 1 && method > 0) {
-        // LZ window bounded by the whole run's input (headers still record
-        // the snapped declared window): -md8g -s over a few MiB must not
-        // allocate match-finder state for 8 GiB.
-        core::uint64 run_bytes = 0;
-        for (const auto& q : queue) {
-            if (!q.is_dir && !q.is_symlink && !q.is_hardlink && !q.is_filecopy)
-                run_bytes += q.file_size;
-        }
-        core::uint64 solid_dict =
-            (dict_size == compress::DICT_SIZE_AUTO)
-                ? compress::resolve_auto_dict(static_cast<core::uint32>(method), run_bytes)
-                : eff_dict;
-        solid_packer = std::make_unique<compress::SolidPacker>(
-            method, static_cast<size_t>(compress::lz_window_for_input(
-                        compress::snap_window_to_fci_grid(solid_dict), run_bytes)));
-        for (size_t i = 0; i < queue.size(); ++i) {
-            solid_chain_member[i] = comp_plan.entries[i].is_solid_chain ? 1 : 0;
-        }
+        archive::ArchiveMutator::BatchAddEntry e;
+        e.src_path = q.src_path;
+        e.entry_name = q.entry_name;
+        e.is_dir = q.is_dir;
+        e.is_symlink = q.is_symlink;
+        e.is_dir_target = q.is_dir_target;
+        e.symlink_target = q.symlink_target;
+        e.is_hardlink = q.is_hardlink;
+        e.hardlink_target = q.hardlink_target;
+        e.is_filecopy = q.is_filecopy;
+        e.filecopy_target = q.filecopy_target;
+        e.file_size = q.file_size;
+        e.delete_source = delete_source || g_delete_sources;
+        e.delete_mode = (queue.size() == 1 || g_delete_sources)
+                            ? g_src_delete_mode
+                            : openrar::io::SourceDeleteMode::Plain;
+        entries.push_back(std::move(e));
     }
 
-    size_t large_files = 0;
-    for (const auto& q : queue) {
-        if (!q.is_dir && !q.is_symlink && !q.is_hardlink && !q.is_filecopy &&
-            q.file_size >= core::MIB) {
-            ++large_files;
-        }
-    }
-    const size_t active_large =
-        std::max<size_t>(1, std::min<size_t>(large_files ? large_files : queue.size(), threads));
-    const unsigned base_inner_threads =
-        (!solid && threads > 1) ? static_cast<unsigned>((threads + active_large - 1) / active_large)
-                                : 1u;
-
-    ThreadPool pool(threads);
-
-    for (size_t i = 0; i < queue.size(); ++i) {
-        const core::uint64 est_ws = (i < exec_plan.entries.size())
-                                        ? exec_plan.entries[i].estimated_workspace_bytes
-                                        : queue[i].file_size;
-        pool.submit([&pl, &queue, &prepared, i, method, &password, delete_source, times_mask,
-                     want_stm, want_acl, want_xattr, est_ws, budget_bytes = prepare_budget,
-                     dict_size, solid, &filter_cfg, &default_group, &default_user, &solid_packer,
-                     &solid_chain_member, base_inner_threads] {
-            std::unique_lock<std::mutex> lk(pl.mu);
-            pl.cv.wait(lk, [&] { return pl.aborting || pl.admit_head == i; });
-            if (pl.aborting) {
-                pl.done[i] = 1;
-            } else {
-                // Record the workspace charge before acquiring so an aborting writer can
-                // always find (and release) it; a 1-byte minimum keeps empty
-                // files inside the budget without a special case.
-                const core::uint64 hold =
-                    std::max<core::uint64>(1, std::min<core::uint64>(est_ws, budget_bytes));
-                pl.holds[i] = hold;
-                pl.cv.wait(lk, [&] { return pl.aborting || pl.budget >= hold; });
-                if (pl.aborting) {
-                    pl.holds[i] = 0;
-                    pl.done[i] = 1;
-                } else {
-                    pl.budget -= hold;
-                    pl.admit_head = i + 1;
-                    lk.unlock();
-                    pl.cv.notify_all();
-
-                    bool okv = false;
-                    try {
-                        if (queue[i].is_hardlink)
-                            okv = archive::ArchiveMutator::prepare_add_hardlink(
-                                queue[i].src_path, queue[i].entry_name, queue[i].hardlink_target,
-                                prepared[i], times_mask, want_acl, default_group, default_user);
-                        else if (queue[i].is_filecopy)
-                            okv = archive::ArchiveMutator::prepare_add_filecopy(
-                                queue[i].src_path, queue[i].entry_name, queue[i].filecopy_target,
-                                prepared[i], times_mask, default_group, default_user, want_xattr);
-                        else if (queue[i].is_symlink)
-                            okv = archive::ArchiveMutator::prepare_add_symlink(
-                                queue[i].src_path, queue[i].entry_name, queue[i].symlink_target,
-                                queue[i].is_dir_target, prepared[i], times_mask, want_acl,
-                                default_group, default_user);
-                        else if (queue[i].is_dir)
-                            okv = archive::ArchiveMutator::prepare_add_dir(
-                                queue[i].src_path, queue[i].entry_name, prepared[i], times_mask,
-                                want_acl, default_group, default_user, want_xattr);
-                        else
-                            okv = archive::ArchiveMutator::prepare_add_file(
-                                queue[i].src_path, queue[i].entry_name, method, password,
-                                prepared[i], times_mask, dict_size, want_stm, want_acl, solid,
-                                /*direct_stream=*/false, filter_cfg, default_group, default_user,
-                                /*threads=*/base_inner_threads, solid_packer.get(),
-                                solid_chain_member[i] != 0, want_xattr);
-                    } catch (...) {
-                        // std::filesystem throws on sources that vanish or
-                        // become unreadable after the scan; same handling as
-                        // a plain false return.
-                        okv = false;
-                    }
-                    if (okv) {
-                        prepared[i].delete_source = delete_source || g_delete_sources;
-                        prepared[i].delete_mode = g_delete_sources
-                                                      ? g_src_delete_mode
-                                                      : openrar::io::SourceDeleteMode::Plain;
-                        g_prog.note_file_done(queue[i].entry_name, queue[i].file_size);
-                    }
-
-                    lk.lock();
-                    pl.ok[i] = okv ? 1 : 0;
-                    pl.done[i] = 1;
-                }
-            }
-            lk.unlock();
-            pl.cv.notify_all();
-        });
-    }
-
-    // Writer-side abort signal: thrown out of on_write, through
-    // write_batch_add (which removes its tmp file), caught below.
-    struct PrepareFailed {
-        size_t index;
+    archive::ArchiveMutator::BatchAddOptions opts;
+    opts.method = method;
+    opts.dict_size = dict_size;
+    opts.sfx_stub_path = sfx_stub;
+    opts.password = password;
+    opts.encrypt_headers = encrypt_headers;
+    opts.solid = solid;
+    opts.threads = threads;
+    opts.memory_budget = 0; // default: 25% of RAM, clamped to 1..32 GiB
+    opts.times_mask = times_mask;
+    if (comment) opts.comment = *comment;
+    opts.want_streams = want_stm;
+    opts.want_acl = want_acl;
+    opts.want_qo = want_qo;
+    opts.want_ams = want_ams;
+    opts.want_xattr = want_xattr;
+    opts.filter_cfg = filter_cfg;
+    opts.max_versions = max_versions;
+    opts.default_group = default_group;
+    opts.default_user = default_user;
+    opts.on_entry_prepared = [](size_t, const std::string& name, core::uint64 sz) {
+        g_prog.note_file_done(name, sz);
     };
+
+    std::string detail;
     size_t failed_index = queue.size();
-    auto on_write = [&](size_t i, const std::string&) {
-        std::unique_lock<std::mutex> lk(pl.mu);
-        pl.cv.wait(lk, [&] { return pl.done[i] || pl.aborting; });
-        if (pl.aborting) {
-            failed_index = std::min(failed_index, i);
-            throw PrepareFailed{i};
-        }
-        if (!pl.ok[i]) {
-            pl.aborting = true;
-            failed_index = i;
-            throw PrepareFailed{i};
-        }
-        // The entry leaves the in-flight set as its payload hits the disk.
-        pl.budget += pl.holds[i];
-        pl.holds[i] = 0;
-        lk.unlock();
-        pl.cv.notify_all();
-    };
-
-    // Drain: release every remaining charge so blocked admissions finish, and
-    // wait until all jobs have reached done[] before the pool joins. Runs on
-    // EVERY exit path — a non-PrepareFailed exception from write_batch_add
-    // must also drain, or workers parked on the admission/budget waits never
-    // finish and ~ThreadPool hangs in join() forever (sweep finding M3).
-    auto drain_pipeline = [&pl] {
-        {
-            std::lock_guard<std::mutex> lk(pl.mu);
-            pl.aborting = true;
-            for (auto& h : pl.holds) {
-                pl.budget += h;
-                h = 0;
-            }
-        }
-        pl.cv.notify_all();
-        std::unique_lock<std::mutex> lk(pl.mu);
-        pl.cv.wait(lk, [&] {
-            for (char d : pl.done)
-                if (!d) return false;
-            return true;
-        });
-    };
-
-    bool ok = false;
-    try {
-        ok = archive::ArchiveMutator::write_batch_add(
-            arc_path, prepared, sfx_stub, password, encrypt_headers, on_write, solid,
-            comment ? *comment : std::vector<core::byte>(), want_qo, want_ams, filter_cfg,
-            max_versions);
-    } catch (const PrepareFailed&) {
-        ok = false;
-    } catch (...) {
-        drain_pipeline();
-        throw;
-    }
-    drain_pipeline();
-
-    if (!ok) {
+    const int rc =
+        archive::ArchiveMutator::run_batch_add_ex(arc_path, entries, opts, detail, &failed_index);
+    if (rc != 0) {
         if (failed_index < queue.size() && err_name) *err_name = queue[failed_index].entry_name;
         if (announce && !g_quiet_mode && !is_vt_supported() && failed_index < queue.size()) {
             std::cout << "Adding    " << sanitize_for_display(queue[failed_index].entry_name)

@@ -73,10 +73,11 @@ public:
         progress_cb_ = cb;
         progress_user_ = user;
     }
-    // Polled once per feed(); return non-zero to abort (feed returns false).
+    // Polled once per feed() and at internal block boundaries; return non-zero to abort.
     void set_cancel(int (*cb)(void*), void* user) {
         cancel_cb_ = cb;
         cancel_user_ = user;
+        packer_.set_cancel(cb, user);
     }
     // Output sink: invoked as completed blocks become available
     // (may be several times per feed, once per block). Return 0 to accept;

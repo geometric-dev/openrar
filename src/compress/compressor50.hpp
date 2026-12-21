@@ -494,6 +494,10 @@ private:
     core::uint64 crc_pos_{0};
 
     std::vector<core::byte>* mem_out_{nullptr};
+    int (*cancel_cb_)(void*){nullptr};
+    void* cancel_user_{nullptr};
+    void (*progress_delta_cb_)(void*, core::uint64){nullptr};
+    void* progress_delta_user_{nullptr};
 
     void init_freq();
     void reset_old_dist() {
@@ -729,6 +733,17 @@ public:
 
     void set_memory_dest(std::vector<core::byte>* mem) { mem_out_ = mem; }
 
+    using CancelCb = int (*)(void*);
+    using ProgressDeltaCb = void (*)(void*, core::uint64);
+    void set_cancel(CancelCb cb, void* user) {
+        cancel_cb_ = cb;
+        cancel_user_ = user;
+    }
+    void set_progress_delta(ProgressDeltaCb cb, void* user) {
+        progress_delta_cb_ = cb;
+        progress_delta_user_ = user;
+    }
+
     // RAT-F probe control (v1.43 M3). Tool-driven only. h1_probe_reset()
     // clears counters; read h1_probe_stats() after a run. extra_chain sets the
     // unbudgeted counterfactual re-walk budget (default 65536).
@@ -803,12 +818,18 @@ public:
 
     static bool compress_buffer(const core::byte* src, size_t src_size,
                                 std::vector<core::byte>& dest, int method = 3,
-                                size_t win_size = 0x200000, const FilterConfig& filter_cfg = {});
+                                size_t win_size = 0x200000, const FilterConfig& filter_cfg = {},
+                                CancelCb cancel_cb = nullptr, void* cancel_user = nullptr,
+                                ProgressDeltaCb progress_cb = nullptr,
+                                void* progress_user = nullptr);
 
     static bool compress_buffer_parallel(const core::byte* src, size_t src_size,
                                          std::vector<core::byte>& dest, int method = 3,
                                          size_t win_size = 0x200000,
-                                         const FilterConfig& filter_cfg = {}, unsigned threads = 0);
+                                         const FilterConfig& filter_cfg = {}, unsigned threads = 0,
+                                         CancelCb cancel_cb = nullptr, void* cancel_user = nullptr,
+                                         ProgressDeltaCb progress_cb = nullptr,
+                                         void* progress_user = nullptr);
 
     // ── Streaming (incremental) compression ─────────────────────────────────
     // Path-A design (docs/streaming-considerations.md §7): the compressor
