@@ -19,8 +19,8 @@
 #include <arm64_neon.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#elif defined(__aarch64__) || defined(__ARM_NEON) || defined(_M_ARM64) ||                          \
-    defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO)
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__ARM_FEATURE_SHA2) ||                  \
+    defined(__ARM_FEATURE_CRYPTO)
 #define OPENRAR_SHA_ARM 1
 #include <arm_neon.h>
 #if defined(__APPLE__)
@@ -125,8 +125,7 @@ static void sha256_transform_scalar(core::uint32* state, const core::byte* block
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("sha,sse4.1")))
 #endif
-static void
-sha256_transform_shani(core::uint32* state, const core::byte* block) {
+static void sha256_transform_shani(core::uint32* state, const core::byte* block) {
     // Transcribed 1:1 from Jeffrey Walton's public-domain SHA-NI implementation
     // (github.com/noloader/SHA-Intrinsics, sha256-x86.c), itself based on
     // Intel's SHA Extensions sample and the Linux kernel sha256_ni_transform

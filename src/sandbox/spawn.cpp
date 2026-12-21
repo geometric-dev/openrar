@@ -236,11 +236,16 @@ std::filesystem::path worker_exe_path() {
 namespace openrar::sandbox {
 
 bool platform_sandbox_available() {
+#if defined(__x86_64__) || defined(__aarch64__)
     // PR_GET_SECCOMP: >=0 when seccomp exists; EINVAL/ENOSYS when not.
     const long r = ::prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
     return !(r == -1 && (errno == EINVAL || errno == ENOSYS));
+#else
+    return false;
+#endif
 }
 
+#if defined(__x86_64__) || defined(__aarch64__)
 namespace {
 
 struct SockFilter {
@@ -281,16 +286,14 @@ void add_allow_arg_nomask(std::vector<SockFilter>& f, uint32_t nr, uint32_t arg_
 }
 
 } // namespace
+#endif
 
 void install_linux_seccomp() {
+#if defined(__x86_64__) || defined(__aarch64__)
 #if defined(__x86_64__)
     const uint32_t arch = AUDIT_ARCH_X86_64;
-#elif defined(__aarch64__)
-    const uint32_t arch = AUDIT_ARCH_AARCH64;
 #else
-    // Unsupported architecture for the sandbox: fail-closed (spawn.hpp
-    // contract) — never continue unsandboxed when a sandbox was requested.
-    _exit(4);
+    const uint32_t arch = AUDIT_ARCH_AARCH64;
 #endif
 
     std::vector<SockFilter> f;
@@ -338,6 +341,11 @@ void install_linux_seccomp() {
         // an unsandboxed parse silently.
         _exit(4);
     }
+#else
+    // Unsupported architecture for the sandbox: fail-closed (spawn.hpp
+    // contract) — never continue unsandboxed when a sandbox was requested.
+    _exit(4);
+#endif
 }
 
 bool spawn_worker_process(const std::string& exe, const std::vector<std::string>& argv_tail,
