@@ -849,7 +849,19 @@ static void test_archive_create() {
     REQUIRE(rc == RAR_OK);
     REQUIRE(std::filesystem::exists(out_pw_rar));
 
-    // Verify encrypted archive requires password
+    // Verify encrypted archive requires password, and wrong password reports non-empty detail
+    uint32_t h_wrong = openrar_archive_open_file(out_pw_rar.string().c_str(), "wrongpw", nullptr,
+                                                 nullptr, nullptr);
+    REQUIRE(h_wrong != 0);
+    auto bad_dest = temp_dir / "bad_pw_extract.txt";
+    rc = openrar_archive_handle_extract_to_path(h_wrong, 0, bad_dest.string().c_str(), nullptr,
+                                                nullptr, nullptr);
+    REQUIRE(rc == RAR_ERR_BAD_PASSWORD);
+    char err_buf[256] = {};
+    REQUIRE(openrar_archive_get_error(err_buf, sizeof(err_buf)) > 0);
+    REQUIRE(err_buf[0] != '\0');
+    openrar_archive_close(h_wrong);
+
     uint32_t h_pw = openrar_archive_open_file(out_pw_rar.string().c_str(), "secret123", nullptr,
                                               nullptr, nullptr);
     REQUIRE(h_pw != 0);

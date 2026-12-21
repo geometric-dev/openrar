@@ -1,8 +1,13 @@
 #include "../../src/archive/archive_reader.hpp"
 #include "../../src/archive/archive_mutator.hpp"
+#include "../../src/archive/rar_errors.hpp"
 #include "../../src/archive/volume.hpp"
 #include "../../src/compress/compress_plan.hpp"
+#include "../../src/compress/compressor50.hpp"
 #include "../../src/core/types.hpp"
+#include "../../src/crypto/aes256.hpp"
+#include "../../src/crypto/crc32.hpp"
+#include "../../src/crypto/pbkdf2.hpp"
 #include "../../src/format/header_writer.hpp"
 #include "../../src/io/file_stream.hpp"
 
@@ -716,6 +721,173 @@ void test_volume_solid_window_clamp() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// Regression: split multi-volume archive with data-only encryption (-p) where
+// individual volume extents do NOT end on a 16-byte AES block boundary AND the
+// final split header sets HASHMAC (crypt_flags 0x0002) while earlier split
+// headers store a plain Pack-CRC32 without 0x0002. Covers both compressed (-m3)
+// and stored (-m0) streaming extraction/test.
+void test_split_encrypted_unaligned_extents_and_hashmac() {
+    std::filesystem::path dir = make_dir("test_vol_split_aes_unaligned");
+    const std::string pw = "secret";
+    const core::byte salt[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const core::byte iv[16] = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    constexpr core::uint8 LG2 = 10; // fast KDF for unit test
+    crypto::Rar5Keys keys{};
+    crypto::Pbkdf2Rar5::derive_keys(pw, salt, sizeof(salt), 1u << LG2, keys);
+
+    auto write_split_encrypted_set =
+        [&](const char* stem, int method, const std::vector<core::byte>& plain,
+            const std::vector<size_t>& split_sizes, bool final_hashmac) -> std::filesystem::path {
+        std::vector<core::byte> payload;
+        if (method > 0) {
+            REQUIRE(compress::Compressor50::compress_buffer(plain.data(), plain.size(), payload,
+                                                            method, 0x20000));
+        } else {
+            payload = plain;
+        }
+        const size_t pad = (16 - (payload.size() % 16)) % 16;
+        payload.insert(payload.end(), pad, core::byte(0));
+        core::byte enc_iv[16];
+        std::memcpy(enc_iv, iv, 16);
+        crypto::Aes256 aes(keys.aes_key);
+        REQUIRE(aes.encrypt_cbc(payload.data(), payload.size(), enc_iv));
+
+        crypto::Crc32 plain_crc;
+        plain_crc.update(plain.data(), plain.size());
+        const core::uint32 raw_crc = plain_crc.get();
+
+        // Partition encrypted payload across volumes using split_sizes; last part gets remainder.
+        std::vector<size_t> part_lens = split_sizes;
+        size_t sum = 0;
+        for (size_t s : part_lens) sum += s;
+        REQUIRE(sum < payload.size());
+        part_lens.push_back(payload.size() - sum);
+
+        size_t offset = 0;
+        std::filesystem::path first_vol;
+        for (size_t v = 0; v < part_lens.size(); ++v) {
+            const bool is_first = (v == 0);
+            const bool is_last = (v + 1 == part_lens.size());
+            std::filesystem::path vp =
+                dir / (std::string(stem) + ".part" + std::to_string(v + 1) + ".rar");
+            if (is_first) first_vol = vp;
+
+            io::FileStream out;
+            REQUIRE(out.open(vp, io::FileMode::CreateAlways));
+            REQUIRE(format::HeaderWriter::write_signature(out));
+
+            format::MainBlock mb;
+            mb.arc_flags = format::MHFL_VOLUME | (is_first ? 0u : format::MHFL_VOLNUMBER);
+            mb.vol_number = v;
+            REQUIRE(format::HeaderWriter::write_main_block(out, mb));
+
+            format::FileBlock fb;
+            fb.file_name = "game/d.pak";
+            fb.unp_size = plain.size();
+            fb.pack_size = static_cast<core::int64>(part_lens[v]);
+            fb.method = static_cast<core::uint32>(method);
+            fb.win_size = (method > 0) ? 0x20000ULL : 0ULL;
+            fb.attributes = 0x20;
+            fb.has_crc32 = true;
+            // Non-final split volumes carry Pack-CRC32 without HASHMAC; final volume
+            // carries either plain CRC32 or a key-tweaked HASHMAC CRC32 (0x0002).
+            if (is_last && final_hashmac) {
+                fb.data_crc32 = raw_crc ^ 0xA5A55A5Au; // tweaked (differs from plaintext CRC)
+                fb.crypt_flags = 0x01 | 0x02;
+            } else if (is_last) {
+                fb.data_crc32 = raw_crc;
+                fb.crypt_flags = 0x01;
+            } else {
+                crypto::Crc32 part_crc;
+                part_crc.update(payload.data() + offset, part_lens[v]);
+                fb.data_crc32 = part_crc.get();
+                fb.crypt_flags = 0x01; // Pack-CRC32: no 0x0002 flag
+            }
+            fb.is_encrypted = true;
+            fb.crypt_version = 0;
+            fb.lg2_count = LG2;
+            std::memcpy(fb.salt.data(), salt, 16);
+            std::memcpy(fb.init_v.data(), iv, 16);
+            fb.has_psw_check = true;
+            std::memcpy(fb.psw_check.data(), keys.psw_check, sizeof(keys.psw_check));
+            std::memcpy(fb.psw_check_csum.data(), keys.psw_check_csum, sizeof(keys.psw_check_csum));
+
+            core::uint64 extra_flags = 0;
+            if (!is_first) extra_flags |= format::HFL_SPLITBEFORE;
+            if (!is_last) extra_flags |= format::HFL_SPLITAFTER;
+            REQUIRE(format::HeaderWriter::write_file_block(out, fb, extra_flags));
+            REQUIRE(out.write(payload.data() + offset, part_lens[v]) == part_lens[v]);
+            offset += part_lens[v];
+
+            format::EndArcBlock eb;
+            eb.end_flags = is_last ? 0u : 0x0001u; // EARCF_NEXTVOL
+            REQUIRE(format::HeaderWriter::write_end_block(out, eb));
+        }
+        return first_vol;
+    };
+
+    // 1. Compressed (-m3) split across 3 volumes at non-16-byte boundaries (7, 14, rem) + HASHMAC
+    std::vector<core::byte> comp_plain(6000);
+    for (size_t i = 0; i < comp_plain.size(); ++i) {
+        comp_plain[i] = static_cast<core::byte>((i * 73u + (i >> 3) * 19u) & 0xFFu);
+    }
+    std::filesystem::path comp_v1 =
+        write_split_encrypted_set("splitcomp", 3, comp_plain, {215, 318}, /*final_hashmac=*/true);
+    {
+        archive::ArchiveReader r;
+        REQUIRE(r.open(comp_v1, pw));
+        REQUIRE(r.entries().size() == 1);
+        REQUIRE(r.entries()[0].extents.size() == 3);
+        REQUIRE(r.entries()[0].extents[0].size % 16 != 0);
+        REQUIRE(r.entries()[0].extents[1].size % 16 != 0);
+        REQUIRE((r.entries()[0].header.crypt_flags & 0x0002u) != 0);
+
+        REQUIRE(r.test_entry_stream(0, archive::ReaderHooks{}) == archive::RAR_OK);
+        std::filesystem::path out_p = dir / "out_comp.bin";
+        {
+            io::FileStream out_f;
+            REQUIRE(out_f.open(out_p, io::FileMode::CreateAlways));
+            REQUIRE(r.extract_entry_stream(0, out_f, archive::ReaderHooks{}) == archive::RAR_OK);
+        }
+        io::FileStream chk;
+        REQUIRE(chk.open(out_p, io::FileMode::ReadOnly));
+        std::vector<core::byte> got(static_cast<size_t>(chk.size()));
+        REQUIRE(chk.read(got.data(), got.size()) == got.size());
+        REQUIRE(got == comp_plain);
+    }
+
+    // 2. Stored (-m0) split across 3 volumes including a tiny <16-byte middle extent (5 bytes)
+    std::vector<core::byte> store_plain(155);
+    for (size_t i = 0; i < store_plain.size(); ++i) {
+        store_plain[i] = static_cast<core::byte>((i * 29u + 7u) & 0xFFu);
+    }
+    std::filesystem::path store_v1 =
+        write_split_encrypted_set("splitstore", 0, store_plain, {71, 5}, /*final_hashmac=*/false);
+    {
+        archive::ArchiveReader r;
+        REQUIRE(r.open(store_v1, pw));
+        REQUIRE(r.entries().size() == 1);
+        REQUIRE(r.entries()[0].extents.size() == 3);
+        REQUIRE(r.test_entry_stream(0, archive::ReaderHooks{}) == archive::RAR_OK);
+
+        std::filesystem::path out_p = dir / "out_store.bin";
+        {
+            io::FileStream out_f;
+            REQUIRE(out_f.open(out_p, io::FileMode::CreateAlways));
+            REQUIRE(r.extract_entry_stream(0, out_f, archive::ReaderHooks{}) == archive::RAR_OK);
+        }
+        io::FileStream chk;
+        REQUIRE(chk.open(out_p, io::FileMode::ReadOnly));
+        std::vector<core::byte> got(static_cast<size_t>(chk.size()));
+        REQUIRE(chk.read(got.data(), got.size()) == got.size());
+        REQUIRE(got == store_plain);
+    }
+
+    std::cout << "[PASS] split encrypted unaligned extents + final-volume HASHMAC propagation\n";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 static const openrar::test::Case k_cases[] = {
     {"test_old_style_numbering_sequence", test_old_style_numbering_sequence, false},
     {"test_old_style_numbering_full_alphabet_and_refusal",
@@ -730,7 +902,9 @@ static const openrar::test::Case k_cases[] = {
     {"test_volume_dict_scale_and_unpver", test_volume_dict_scale_and_unpver, false},
     {"test_volume_period_corpus_regression", test_volume_period_corpus_regression, false},
     {"test_volume_solid_window_clamp", test_volume_solid_window_clamp, false},
-    {"test_volume_spool_honours_filter_cfg", test_volume_spool_honours_filter_cfg, false}};
+    {"test_volume_spool_honours_filter_cfg", test_volume_spool_honours_filter_cfg, false},
+    {"test_split_encrypted_unaligned_extents_and_hashmac",
+     test_split_encrypted_unaligned_extents_and_hashmac, false}};
 
 int main(int argc, char* argv[]) {
     openrar::test::route_crt_asserts_to_stderr();

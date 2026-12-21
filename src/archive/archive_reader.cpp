@@ -1450,6 +1450,14 @@ bool ArchiveReader::scan_archive(const ReaderHooks& hooks, bool strict_volumes, 
                 prev.header.data_crc32 = re.header.data_crc32;
                 prev.header.has_blake2sp = re.header.has_blake2sp;
                 if (re.header.has_blake2sp) prev.header.blake2sp = re.header.blake2sp;
+                // Carry the final volume's HASHMAC (0x0002) flag alongside its
+                // final checksums: non-final split headers store a plain
+                // Pack-CRC32 without 0x0002, while the final split header sets
+                // 0x0002 when its data_crc32 / blake2sp is key-tweaked.
+                if (re.header.is_encrypted) {
+                    prev.header.crypt_flags =
+                        (prev.header.crypt_flags & ~0x0002u) | (re.header.crypt_flags & 0x0002u);
+                }
             } else {
                 raw_all.push_back(std::move(re));
             }
@@ -1722,22 +1730,31 @@ public:
                 got += n;
                 continue;
             }
-            if (eof_ || error_ || !refill()) break;
+            if (eof_ || error_ || truncated_ || !refill()) break;
         }
         return got;
     }
 
     bool error() const { return error_; }
+    bool truncated() const { return truncated_; }
     bool missing() const { return missing_; }
     const std::filesystem::path& missing_path() const { return missing_path_; }
 
 private:
     bool refill() {
-        for (;;) {
+        // Reassemble AES-256-CBC ciphertext blocks that straddle a volume split
+        // boundary: the total encrypted payload is a multiple of 16 bytes, but
+        // individual volume extents can end at any byte offset.
+        size_t filled = carry_len_;
+        if (carry_len_ > 0) {
+            std::memcpy(staging_.data(), carry_, carry_len_);
+            carry_len_ = 0;
+        }
+
+        while (filled < staging_.size()) {
             if (ext_idx_ >= exts_.size()) {
                 stream_.close();
-                eof_ = true;
-                return false;
+                break;
             }
             if (!stream_.is_open()) {
                 const auto& ext = exts_[ext_idx_];
@@ -1752,39 +1769,57 @@ private:
                     return false;
                 }
             }
-            const size_t take =
-                static_cast<size_t>(std::min<core::uint64>(ext_remain_, staging_.size()));
-            if (take == 0) {
+            if (ext_remain_ == 0) {
                 stream_.close();
                 ++ext_idx_;
                 continue;
             }
-            if (stream_.read(staging_.data(), take) != take) {
+            const size_t take =
+                static_cast<size_t>(std::min<core::uint64>(ext_remain_, staging_.size() - filled));
+            if (stream_.read(staging_.data() + filled, take) != take) {
+                truncated_ = true;
+                return false;
+            }
+            filled += take;
+            ext_remain_ -= take;
+            if (ext_remain_ == 0) {
+                stream_.close();
+                ++ext_idx_;
+            }
+            if (!aes_ || filled >= 16) break;
+        }
+
+        if (filled == 0) {
+            eof_ = true;
+            return false;
+        }
+
+        size_t plain = filled;
+        if (aes_) {
+            const size_t rem = filled % 16;
+            plain = filled - rem;
+            if (rem > 0) {
+                if (ext_idx_ < exts_.size()) {
+                    // Carry the partial ciphertext block into the next extent.
+                    std::memcpy(carry_, staging_.data() + plain, rem);
+                    carry_len_ = rem;
+                } else {
+                    // All extents exhausted with a non-16-byte-aligned total:
+                    // genuinely truncated or corrupt ciphertext.
+                    truncated_ = true;
+                    return false;
+                }
+            }
+            // decrypt_cbc leaves the slice's last ciphertext block in iv_ —
+            // exactly the next slice's IV.
+            if (!aes_->decrypt_cbc(staging_.data(), plain, iv_)) {
                 error_ = true;
                 return false;
             }
-            size_t plain = take;
-            if (aes_) {
-                // Encrypted payload length is a multiple of the AES block
-                // size and 64 KiB slices keep every boundary aligned, so a
-                // short tail cannot occur in a well-formed archive.
-                // decrypt_cbc leaves the slice's last ciphertext block in
-                // iv_ — exactly the next slice's IV.
-                plain = take - (take % 16);
-                if (plain != take) {
-                    error_ = true;
-                    return false;
-                }
-                if (!aes_->decrypt_cbc(staging_.data(), plain, iv_)) {
-                    error_ = true;
-                    return false;
-                }
-            }
-            plain_len_ = plain;
-            plain_pos_ = 0;
-            ext_remain_ -= take;
-            return true;
         }
+        plain_len_ = plain;
+        plain_pos_ = 0;
+        return true;
     }
 
     std::vector<VolumeExtent> exts_;
@@ -1795,11 +1830,14 @@ private:
     std::function<bool(const std::filesystem::path&, io::FileStream&)> open_source_;
     std::unique_ptr<crypto::Aes256> aes_;
     core::byte iv_[16]{};
+    core::byte carry_[16]{};
+    size_t carry_len_{0};
     std::vector<core::byte> staging_;
     size_t plain_pos_{0};
     size_t plain_len_{0};
     bool eof_{false};
     bool error_{false};
+    bool truncated_{false};
     bool missing_{false};
     std::filesystem::path missing_path_;
 };
@@ -1845,54 +1883,37 @@ int ArchiveReader::stream_payload(size_t idx, crypto::Rar5Keys* keys,
 
     int rc = RAR_OK;
     if (entry.header.method == 0) {
-        // Stored: stream extents in 64 KiB chunks, decrypting in place.
-        std::vector<VolumeExtent> exts;
-        if (entry.extents.empty())
-            exts.push_back({path_, entry.data_offset, entry.data_size});
-        else
-            exts = entry.extents;
-        core::byte iv[16];
-        std::unique_ptr<crypto::Aes256> aes;
-        if (keys) {
-            std::memcpy(iv, entry.header.init_v.data(), 16);
-            aes = std::make_unique<crypto::Aes256>(keys->aes_key);
-        }
+        // Stored: stream extents in 64 KiB chunks via ExtentPullSource so
+        // encrypted payloads split across non-16-byte volume boundaries carry
+        // partial AES blocks cleanly into the next extent.
+        ExtentPullSource src(entry, path_, keys,
+                             [this](const std::filesystem::path& vol, io::FileStream& vs) {
+                                 return open_extent_source(vol, vs);
+                             });
         std::vector<core::byte> buf(STREAM_CHUNK);
-        for (const auto& ext : exts) {
-            io::FileStream vs;
-            if (!open_extent_source(ext.volume_path, vs)) {
-                missing_volume_path_ = ext.volume_path;
-                return RAR_ERR_MISSING_VOLUME;
+        for (;;) {
+            if (hooks.cancelled()) {
+                status.aborted = true;
+                return RAR_ERR_ABORTED;
             }
-            if (!vs.seek(static_cast<core::int64>(ext.offset), io::SeekOrigin::Begin))
-                return RAR_ERR_IO;
-            core::uint64 remain = ext.size;
-            while (remain > 0) {
-                const size_t take = static_cast<size_t>(std::min<core::uint64>(remain, buf.size()));
-                if (hooks.cancelled()) {
-                    status.aborted = true;
-                    return RAR_ERR_ABORTED;
-                }
-                if (vs.read(buf.data(), take) != take) return RAR_ERR_TRUNCATED;
-                if (aes) {
-                    // Payload length is a multiple of the AES block size and
-                    // 64 KiB slices keep every boundary aligned; a short tail
-                    // means a corrupt set, not decryptable data.
-                    if (take % 16 != 0) return RAR_ERR_TRUNCATED;
-                    if (!aes->decrypt_cbc(buf.data(), take, iv)) return RAR_ERR_TRUNCATED;
-                }
-                // Encrypted payloads are block-padded: the final slice may
-                // decrypt past unp_size — emit only the real bytes (mirrors
-                // extract_store_entry's write_len cap).
-                size_t emit = take;
-                if (aes && produced + emit > total) emit = static_cast<size_t>(total - produced);
-                if (!core_sink(buf.data(), emit)) {
-                    if (status.limit_exceeded) return RAR_ERR_LIMIT_EXCEEDED;
-                    return status.aborted ? RAR_ERR_ABORTED : RAR_ERR_IO;
-                }
-                remain -= take;
+            const size_t got = src.pull(buf.data(), buf.size());
+            if (got == 0) break;
+            // Encrypted payloads are block-padded: the final slice may
+            // decrypt past unp_size — emit only the real bytes (mirrors
+            // extract_store_entry's write_len cap).
+            size_t emit = got;
+            if (keys && produced + emit > total) emit = static_cast<size_t>(total - produced);
+            if (!core_sink(buf.data(), emit)) {
+                if (status.limit_exceeded) return RAR_ERR_LIMIT_EXCEEDED;
+                return status.aborted ? RAR_ERR_ABORTED : RAR_ERR_IO;
             }
         }
+        if (src.missing()) {
+            missing_volume_path_ = src.missing_path();
+            return RAR_ERR_MISSING_VOLUME;
+        }
+        if (src.truncated()) return RAR_ERR_TRUNCATED;
+        if (src.error()) return RAR_ERR_IO;
     } else {
         if (entry.data_size > SIZE_MAX) return false;
         ExtentPullSource src(entry, path_, keys,
@@ -1912,7 +1933,9 @@ int ArchiveReader::stream_payload(size_t idx, crypto::Rar5Keys* keys,
             else if (src.missing()) {
                 missing_volume_path_ = src.missing_path();
                 rc = RAR_ERR_MISSING_VOLUME;
-            } else if (src.error())
+            } else if (src.truncated())
+                rc = RAR_ERR_TRUNCATED;
+            else if (src.error())
                 rc = RAR_ERR_IO;
             else if (last_decompress_error_ == compress::DecompressErrorCode::AllocationFailed)
                 rc = RAR_ERR_NOMEM;

@@ -344,7 +344,10 @@ int durable_write_to(const std::filesystem::path& dest,
     std::error_code ec;
     if (dest.has_parent_path() && !dest.parent_path().empty()) {
         std::filesystem::create_directories(dest.parent_path(), ec);
-        if (ec) return RAR_ERR_IO; // Fail fast if parent directory cannot be created
+        if (ec) {
+            set_error("cannot create destination parent directory");
+            return RAR_ERR_IO; // Fail fast if parent directory cannot be created
+        }
     }
     // v1.24 M1: crypto-random temp in the destination directory, referenced
     // in a per-directory journal before it is created (durable-first), and
@@ -370,6 +373,32 @@ int durable_write_to(const std::filesystem::path& dest,
         return RAR_ERR_IO;
     }
     return RAR_OK;
+}
+
+void set_stream_entry_error(int rc, const char* op,
+                            const openrar::archive::ArchiveReader* reader = nullptr) {
+    if (rc == RAR_OK) return;
+    if (rc == RAR_ERR_LIMIT_EXCEEDED)
+        set_error("resource limit exceeded");
+    else if (rc == RAR_ERR_MISSING_VOLUME)
+        set_error(reader ? "missing volume: " + openrar::io::u8_str(reader->missing_volume_path())
+                         : "missing volume");
+    else if (rc == RAR_ERR_BAD_PASSWORD)
+        set_error("wrong password for encrypted entry");
+    else if (rc == RAR_ERR_ENCRYPTED)
+        set_error("entry is encrypted (no password supplied at open)");
+    else if (rc == RAR_ERR_CRC_MISMATCH)
+        set_error("checksum mismatch");
+    else if (rc == RAR_ERR_TRUNCATED)
+        set_error("packed stream ended early");
+    else if (rc == RAR_ERR_NOMEM)
+        set_error("out of memory");
+    else if (rc == RAR_ERR_ABORTED)
+        set_error(std::string(op) + " aborted");
+    else if (rc == RAR_ERR_IO)
+        set_error(std::string(op) + " I/O error");
+    else
+        set_error(std::string(op) + " failed");
 }
 
 // ── Buffer-backed handle: the frozen in-memory MVP behavior ─────────────────
@@ -756,6 +785,7 @@ struct FileArchiveHandle : ArchiveHandleBase {
                          ? RAR_OK
                          : RAR_ERR_IO;
             if (rc == RAR_OK && ctx.progress) ctx.progress(ctx.user, 0, 0);
+            set_stream_entry_error(rc, "extract", reader.get());
             return rc;
         }
 
@@ -770,7 +800,7 @@ struct FileArchiveHandle : ArchiveHandleBase {
         return durable_write_to(dest, [&](openrar::io::FileStream& f) {
             int rc = reader->extract_entry_stream(reader_index[entry_index], f, hooks,
                                                   has_limits ? &limits : nullptr, &limit_state);
-            if (rc == RAR_ERR_LIMIT_EXCEEDED) set_error("resource limit exceeded");
+            set_stream_entry_error(rc, "extract", reader.get());
             return rc;
         });
     }
@@ -789,20 +819,7 @@ struct FileArchiveHandle : ArchiveHandleBase {
         openrar::archive::ReaderHooks hooks = make_reader_hooks(ctx);
         int rc = reader->test_entry_stream(reader_index[entry_index], hooks,
                                            has_limits ? &limits : nullptr, &limit_state);
-        if (rc == RAR_ERR_LIMIT_EXCEEDED)
-            set_error("resource limit exceeded");
-        else if (rc == RAR_ERR_MISSING_VOLUME)
-            set_error("missing volume: " + openrar::io::u8_str(reader->missing_volume_path()));
-        else if (rc == RAR_ERR_BAD_PASSWORD)
-            set_error("wrong password for encrypted entry");
-        else if (rc == RAR_ERR_ENCRYPTED)
-            set_error("entry is encrypted (no password supplied at open)");
-        else if (rc == RAR_ERR_CRC_MISMATCH)
-            set_error("checksum mismatch");
-        else if (rc == RAR_ERR_TRUNCATED)
-            set_error("packed stream ended early");
-        else if (rc == RAR_ERR_ABORTED)
-            set_error("test aborted");
+        set_stream_entry_error(rc, "test", reader.get());
         return rc;
     }
 
@@ -2965,7 +2982,7 @@ int OPENRAR_DLL_CALL openrar_archive_extract_file_to_path_limits(const char* arc
         return durable_write_to(dest, [&](openrar::io::FileStream& f) {
             int rc = reader->extract_entry_stream(reader_index[entry_index], f, hooks, p_limits,
                                                   &limit_state);
-            if (rc == RAR_ERR_LIMIT_EXCEEDED) set_error("resource limit exceeded");
+            set_stream_entry_error(rc, "extract", reader.get());
             return rc;
         });
     } catch (const std::exception& e) {
