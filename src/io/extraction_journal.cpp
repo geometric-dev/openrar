@@ -5,10 +5,13 @@
 #include "path_util.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +24,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -117,6 +121,8 @@ public:
     // missing, or unreadable.
     bool open_existing(const std::filesystem::path& p) { return open(p, OPEN_EXISTING); }
 
+    bool lock_acquired() const { return h_ != INVALID_HANDLE_VALUE; }
+
     bool read_all(std::string& out) {
         if (h_ == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER li;
@@ -182,10 +188,39 @@ unsigned long this_pid() {
 
 #else // POSIX
 
+std::atomic<int> g_flock_test_errno{0};
+
+bool is_flock_unsupported_errno(int err) {
+    if (err == ENOSYS || err == ENOLCK || err == EINVAL) return true;
+#ifdef EOPNOTSUPP
+    if (err == EOPNOTSUPP) return true;
+#endif
+#if defined(ENOTSUP) && (!defined(EOPNOTSUPP) || ENOTSUP != EOPNOTSUPP)
+    if (err == ENOTSUP) return true;
+#endif
+    return false;
+}
+
+int try_flock_ex_nb(int fd) {
+    const int fake = g_flock_test_errno.load(std::memory_order_relaxed);
+    if (fake != 0) {
+        errno = fake;
+        return -1;
+    }
+    int r = 0;
+    do {
+        r = ::flock(fd, LOCK_EX | LOCK_NB);
+    } while (r != 0 && errno == EINTR);
+    return r;
+}
+
 // flock-held journal file (flock(LOCK_EX|LOCK_NB) is the advisory lock).
 // NOTE: flock conflicts across open file descriptions even within one
 // process, so an in-process sweep correctly sees this session's journals as
-// locked.
+// locked. On filesystems that do not implement flock() (e.g. Android FUSE
+// shared storage returning ENOSYS, or lockless network mounts), opens succeed
+// with lock_acquired() == false so extraction still works and sweep_directory
+// falls back to PID liveness checks before touching an unlocked journal.
 class LockedFile {
 public:
     LockedFile() = default;
@@ -200,22 +235,30 @@ public:
         close();
         if (h == nullptr) return false;
         fd_ = static_cast<int>(reinterpret_cast<intptr_t>(h));
-        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
-            int saved = errno;
-            ::close(fd_);
-            fd_ = -1;
-            errno = saved;
-            return false;
+        if (try_flock_ex_nb(fd_) == 0) {
+            lock_acquired_ = true;
+            return true;
         }
-        return true;
+        if (is_flock_unsupported_errno(errno)) {
+            lock_acquired_ = false;
+            return true;
+        }
+        int saved = errno;
+        ::close(fd_);
+        fd_ = -1;
+        lock_acquired_ = false;
+        errno = saved;
+        return false;
     }
 
     bool open_create(const std::filesystem::path& p) {
-        return open(p, O_RDWR | O_CREAT | O_CLOEXEC, true);
+        return open(p, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, true);
     }
     bool open_existing(const std::filesystem::path& p) {
         return open(p, O_RDWR | O_CLOEXEC, false);
     }
+
+    bool lock_acquired() const { return lock_acquired_; }
 
     bool read_all(std::string& out) {
         if (fd_ < 0) return false;
@@ -253,29 +296,94 @@ public:
             ::close(fd_);
             fd_ = -1;
         }
+        lock_acquired_ = false;
     }
 
 private:
-    bool open(const std::filesystem::path& p, int flags, bool lock_now) {
+    bool open(const std::filesystem::path& p, int flags, bool unlink_on_lock_fail) {
         close();
         fd_ = ::open(p.c_str(), flags, 0600);
         if (fd_ < 0) return false;
-        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
-            int saved = errno;
-            ::close(fd_);
-            fd_ = -1;
-            errno = saved;
-            return false;
+        if (try_flock_ex_nb(fd_) == 0) {
+            lock_acquired_ = true;
+            return true;
         }
-        (void)lock_now;
-        return true;
+        if (is_flock_unsupported_errno(errno)) {
+            lock_acquired_ = false;
+            return true;
+        }
+        int saved = errno;
+        ::close(fd_);
+        fd_ = -1;
+        lock_acquired_ = false;
+        if (unlink_on_lock_fail) {
+            ::unlink(p.c_str());
+        }
+        errno = saved;
+        return false;
     }
 
     int fd_ = -1;
+    bool lock_acquired_ = false;
 };
 
 unsigned long this_pid() {
     return static_cast<unsigned long>(::getpid());
+}
+
+bool parse_journal_pid(const std::string& name, unsigned long& pid_out) {
+    // Shape: ".openrar_journal_<pid>_<time>_<nonce>.tmp"
+    constexpr const char* PREFIX = ".openrar_journal_";
+    constexpr size_t PREFIX_LEN = 17;
+    constexpr size_t SUFFIX_LEN = 4; // ".tmp"
+    if (name.size() <= PREFIX_LEN + SUFFIX_LEN) return false;
+    if (name.compare(0, PREFIX_LEN, PREFIX) != 0) return false;
+    if (name.compare(name.size() - SUFFIX_LEN, SUFFIX_LEN, ".tmp") != 0) return false;
+
+    const size_t end = name.size() - SUFFIX_LEN;
+    size_t pos = PREFIX_LEN;
+    unsigned long pid = 0;
+    bool have_pid = false;
+    while (pos < end && name[pos] >= '0' && name[pos] <= '9') {
+        const unsigned long d = static_cast<unsigned long>(name[pos] - '0');
+        if (pid > (std::numeric_limits<unsigned long>::max() - d) / 10) return false;
+        pid = pid * 10 + d;
+        have_pid = true;
+        ++pos;
+    }
+    if (!have_pid || pid == 0 || pos >= end || name[pos] != '_') return false;
+    ++pos;
+
+    bool have_ts = false;
+    while (pos < end && name[pos] >= '0' && name[pos] <= '9') {
+        have_ts = true;
+        ++pos;
+    }
+    if (!have_ts || pos >= end || name[pos] != '_') return false;
+    ++pos;
+    if (pos >= end) return false; // non-empty nonce required
+
+    pid_out = pid;
+    return true;
+}
+
+bool journal_creator_may_be_alive(const std::filesystem::path& jpath) {
+    unsigned long pid = 0;
+    if (!parse_journal_pid(u8_str(jpath.filename()), pid)) {
+        // Unrecognized filename shape: fail safe and leave it untouched.
+        return true;
+    }
+    if (pid == this_pid()) {
+        // Same live process (protects concurrent in-process sessions/sweeps).
+        return true;
+    }
+    if (pid > static_cast<unsigned long>(std::numeric_limits<pid_t>::max())) {
+        return true;
+    }
+    if (::kill(static_cast<pid_t>(pid), 0) == 0) return true;
+    // Only ESRCH proves the creator process is gone; EPERM means it exists
+    // under another UID and any other unexpected error fails safe.
+    return errno != ESRCH;
 }
 
 #endif // _WIN32
@@ -318,6 +426,14 @@ bool append_record(LockedFile& f, const std::filesystem::path& temp_abs, bool sy
 // ── ExtractionSession ────────────────────────────────────────────────────────
 
 ExtractionSession::ExtractionSession() = default;
+
+void ExtractionSession::set_flock_errno_for_test(int err) {
+#ifdef _WIN32
+    (void)err;
+#else
+    g_flock_test_errno.store(err, std::memory_order_relaxed);
+#endif
+}
 
 bool ExtractionSession::matches_temp_shape(const std::string& name) {
     // <name>.<32 lowercase hex>.tmp  (name part non-empty)
@@ -421,6 +537,7 @@ bool ExtractionSession::register_temp(const std::filesystem::path& dir,
                                       const std::filesystem::path& temp_abs) {
     std::filesystem::path key = normalize_dir(dir);
     auto it = journals_.find(key);
+    bool created_new = false;
     if (it == journals_.end()) {
         // Startup sweep for this directory — once, before this run's journal
         // exists here. Locked journals of live concurrent extractors are
@@ -458,6 +575,7 @@ bool ExtractionSession::register_temp(const std::filesystem::path& dir,
         }
         it = journals_.emplace(key, DirJournal{lf.release(), 0, 0, lru_.end()}).first;
         journal_paths_[key] = jpath;
+        created_new = true;
         if (granularity_ == DurabilityGranularity::Batch) {
             lru_.push_back(key);
             it->second.lru_it = std::prev(lru_.end());
@@ -467,13 +585,33 @@ bool ExtractionSession::register_temp(const std::filesystem::path& dir,
         touch_journal(key);
     }
 
+    auto cleanup_new_journal = [&]() {
+        if (!created_new || it->second.in_flight != 0) return;
+        static_cast<LockedFile*>(it->second.file)->close();
+        delete static_cast<LockedFile*>(it->second.file);
+        const auto jp = journal_paths_.find(key);
+        if (jp != journal_paths_.end()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(jp->second, rm_ec);
+            journal_paths_.erase(jp);
+        }
+        if (it->second.lru_tracked) {
+            lru_.erase(it->second.lru_it);
+            it->second.lru_tracked = false;
+        }
+        journals_.erase(it);
+    };
+
     bool ok;
     if (granularity_ == DurabilityGranularity::Batch) {
         ok = append_record_deferred(it->second.file, temp_abs);
     } else {
         ok = append_record(*static_cast<LockedFile*>(it->second.file), temp_abs);
     }
-    if (!ok) return false;
+    if (!ok) {
+        cleanup_new_journal();
+        return false;
+    }
     ++register_count_;
 
     if (granularity_ == DurabilityGranularity::Batch && crash_after_ > 0 &&
@@ -484,7 +622,10 @@ bool ExtractionSession::register_temp(const std::filesystem::path& dir,
     // Batch mode: sync at the boundary (every batch_sync_boundary_ appends).
     if (granularity_ == DurabilityGranularity::Batch &&
         ++it->second.pending >= batch_sync_boundary_) {
-        if (!sync_journal(it->second.file)) return false;
+        if (!sync_journal(it->second.file)) {
+            cleanup_new_journal();
+            return false;
+        }
         it->second.pending = 0;
     }
     ++it->second.in_flight;
@@ -501,6 +642,7 @@ bool ExtractionSession::register_temp_contained(ContainmentRoot::VerifiedDir& di
                                                 const std::filesystem::path& journal_dir_key,
                                                 const std::filesystem::path& temp_abs) {
     auto it = journals_.find(journal_dir_key);
+    bool created_new = false;
     if (it == journals_.end()) {
         // Startup sweep for this directory (path-based; fail-safe direction:
         // an unanchored iteration can only MISS journals, never delete
@@ -541,6 +683,7 @@ bool ExtractionSession::register_temp_contained(ContainmentRoot::VerifiedDir& di
         }
         it = journals_.emplace(journal_dir_key, DirJournal{lf.release(), 0, 0, lru_.end()}).first;
         journal_paths_[journal_dir_key] = journal_dir_key / name;
+        created_new = true;
         if (granularity_ == DurabilityGranularity::Batch) {
             lru_.push_back(journal_dir_key);
             it->second.lru_it = std::prev(lru_.end());
@@ -550,13 +693,33 @@ bool ExtractionSession::register_temp_contained(ContainmentRoot::VerifiedDir& di
         touch_journal(journal_dir_key);
     }
 
+    auto cleanup_new_journal = [&]() {
+        if (!created_new || it->second.in_flight != 0) return;
+        static_cast<LockedFile*>(it->second.file)->close();
+        delete static_cast<LockedFile*>(it->second.file);
+        const auto jp = journal_paths_.find(journal_dir_key);
+        if (jp != journal_paths_.end()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(jp->second, rm_ec);
+            journal_paths_.erase(jp);
+        }
+        if (it->second.lru_tracked) {
+            lru_.erase(it->second.lru_it);
+            it->second.lru_tracked = false;
+        }
+        journals_.erase(it);
+    };
+
     bool ok;
     if (granularity_ == DurabilityGranularity::Batch) {
         ok = append_record_deferred(it->second.file, temp_abs);
     } else {
         ok = append_record(*static_cast<LockedFile*>(it->second.file), temp_abs);
     }
-    if (!ok) return false;
+    if (!ok) {
+        cleanup_new_journal();
+        return false;
+    }
     ++register_count_;
 
     if (granularity_ == DurabilityGranularity::Batch && crash_after_ > 0 &&
@@ -567,7 +730,10 @@ bool ExtractionSession::register_temp_contained(ContainmentRoot::VerifiedDir& di
     // Batch mode: sync at the boundary (every batch_sync_boundary_ appends).
     if (granularity_ == DurabilityGranularity::Batch &&
         ++it->second.pending >= batch_sync_boundary_) {
-        if (!sync_journal(it->second.file)) return false;
+        if (!sync_journal(it->second.file)) {
+            cleanup_new_journal();
+            return false;
+        }
         it->second.pending = 0;
     }
     ++it->second.in_flight;
@@ -684,6 +850,14 @@ bool ExtractionSession::sweep_directory(const std::filesystem::path& dir) {
     for (const auto& jpath : journals) {
         LockedFile lf;
         if (!lf.open_existing(jpath)) continue; // locked: a live extractor owns it
+#ifndef _WIN32
+        if (!lf.lock_acquired() && journal_creator_may_be_alive(jpath)) {
+            // Filesystem does not support flock(): skip any journal whose
+            // creator PID may still be alive (including concurrent sessions in
+            // this process).
+            continue;
+        }
+#endif
         std::string content;
         if (!lf.read_all(content)) continue;
         if (content.size() < JOURNAL_HEADER_LEN ||

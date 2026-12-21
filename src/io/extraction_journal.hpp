@@ -110,6 +110,12 @@ public:
     // sync-after-every-record produces the same journal content as entry mode.
     void set_batch_sync_boundary_for_test(unsigned n) { batch_sync_boundary_ = n; }
 
+    // Test hook (POSIX): force flock() calls on journal files to fail with
+    // `err` (0 = real syscall). Lets tests exercise filesystems that do not
+    // implement flock() (e.g. ENOSYS on Android FUSE shared storage). No-op on
+    // Windows.
+    static void set_flock_errno_for_test(int err);
+
     // ── Durability policy (v1.39.0) ─────────────────────────────────────────
     // `entry` (default) = the v1.24 contract, unchanged. `batch` = the
     // opt-in revision: deferred record sync, no temp flush, session-held

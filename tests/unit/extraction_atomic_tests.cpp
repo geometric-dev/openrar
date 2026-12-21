@@ -14,6 +14,7 @@
 #include "../../src/io/path_util.hpp"
 
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -861,7 +862,7 @@ void test_temp_mode_private_then_final() {
     io::AtomicWriter writer;
     REQUIRE(writer.open_contained(session, "", "private.txt"));
     writer.stream().write("secret", 6);
-    struct stat st {};
+    struct stat st{};
     REQUIRE(::stat(writer.temp_path().c_str(), &st) == 0);
     REQUIRE((st.st_mode & 07777) == 0600); // private while the writer is open
     writer.set_committed_mode(0644);
@@ -886,6 +887,126 @@ void test_temp_mode_private_then_final() {
     std::cout << "[PASS] temp mode is private during extraction\n";
     rm_dir(dir);
 }
+
+void test_flock_unsupported_extraction_and_sweep() {
+    // Regression: Android shared storage (FUSE) and lockless network mounts
+    // return ENOSYS / EOPNOTSUPP / ENOLCK / EINVAL from flock(). Extraction
+    // must succeed without leaving journal or temp files, startup sweep must
+    // preserve live runs while still cleaning dead-PID orphans, and genuine
+    // lock failures (EWOULDBLOCK) must not leave empty journal files behind.
+    struct FlockReset {
+        ~FlockReset() { io::ExtractionSession::set_flock_errno_for_test(0); }
+    } reset_guard;
+
+    const fs::path dir = make_test_dir("flock_unsupported");
+
+    auto has_any_tmp_or_journal = [](const fs::path& d) {
+        std::error_code ec;
+        for (fs::directory_iterator it(d, ec), end; it != end; it.increment(ec)) {
+            if (ec) break;
+            const std::string name = it->path().filename().string();
+            if (name.find(".openrar_journal_") == 0 ||
+                io::ExtractionSession::matches_temp_shape(name)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const std::string payload = "hello from a flock-less FUSE filesystem!\n";
+
+    // 1. AtomicWriter::open + commit succeeds for every unsupported-flock errno.
+    const int unsupported_errnos[] = {
+        ENOSYS,
+#ifdef EOPNOTSUPP
+        EOPNOTSUPP,
+#endif
+        ENOLCK,
+        EINVAL,
+    };
+    for (int idx = 0; idx < static_cast<int>(sizeof(unsupported_errnos) / sizeof(int)); ++idx) {
+        io::ExtractionSession::set_flock_errno_for_test(unsupported_errnos[idx]);
+        const fs::path dest = dir / ("out_" + std::to_string(idx) + ".bin");
+        {
+            io::ExtractionSession session;
+            io::AtomicWriter writer;
+            REQUIRE(writer.open(session, dest));
+            REQUIRE(writer.stream().write(payload.data(), payload.size()) == payload.size());
+            REQUIRE(writer.commit());
+        }
+        REQUIRE(read_file(dest) == payload);
+        REQUIRE(!has_any_tmp_or_journal(dir));
+    }
+
+    // 2. Contained write (Anchored/LockedFile::adopt) also succeeds under ENOSYS.
+    io::ExtractionSession::set_flock_errno_for_test(ENOSYS);
+    {
+        io::ExtractionSession session;
+        session.force_containment_fallback_for_test();
+        REQUIRE(session.attach_root(dir));
+        io::AtomicWriter writer;
+        REQUIRE(writer.open_contained(session, "", "contained.bin"));
+        REQUIRE(writer.stream().write(payload.data(), payload.size()) == payload.size());
+        REQUIRE(writer.commit());
+    }
+    REQUIRE(read_file(dir / "contained.bin") == payload);
+    REQUIRE(!has_any_tmp_or_journal(dir));
+
+    // 3. Startup sweep under ENOSYS skips live runs (same PID) and concurrent
+    //    sessions, while still sweeping an orphaned journal from a dead PID.
+    {
+        const fs::path orphan = dir / "orphan.0123456789abcdef0123456789abcdef.tmp";
+        write_file(orphan, "dead");
+        std::string dead_journal = "OPENRAR-JOURNAL 1\n";
+        dead_journal += make_record(orphan);
+        const fs::path dead_jpath = dir / ".openrar_journal_999999_1234567890_deadbeef.tmp";
+        write_file(dead_jpath, dead_journal);
+
+        io::ExtractionSession live_session;
+        io::AtomicWriter live_writer;
+        REQUIRE(live_writer.open(live_session, dir / "live.bin"));
+        REQUIRE(live_writer.stream().write(payload.data(), payload.size()) == payload.size());
+
+        // Dead-PID orphan was swept during live_writer.open(); live run survived.
+        REQUIRE(!file_exists(orphan));
+        REQUIRE(!file_exists(dead_jpath));
+        REQUIRE(file_exists(live_writer.temp_path()));
+        REQUIRE(find_journals(dir).size() == 1);
+
+        // An explicit sweep while live_writer is open must leave it untouched.
+        REQUIRE(io::ExtractionSession::sweep_directory(dir));
+        REQUIRE(file_exists(live_writer.temp_path()));
+        REQUIRE(find_journals(dir).size() == 1);
+
+        // A second concurrent session works alongside without touching the first.
+        io::ExtractionSession other_session;
+        io::AtomicWriter other_writer;
+        REQUIRE(other_writer.open(other_session, dir / "other.bin"));
+        REQUIRE(other_writer.stream().write(payload.data(), payload.size()) == payload.size());
+        REQUIRE(find_journals(dir).size() == 2);
+
+        REQUIRE(live_writer.commit());
+        REQUIRE(other_writer.commit());
+        REQUIRE(read_file(dir / "live.bin") == payload);
+        REQUIRE(read_file(dir / "other.bin") == payload);
+        REQUIRE(!has_any_tmp_or_journal(dir));
+    }
+
+    // 4. Genuine lock contention (EWOULDBLOCK) still fails open() cleanly and
+    //    removes any empty journal file it created.
+    io::ExtractionSession::set_flock_errno_for_test(EWOULDBLOCK);
+    {
+        io::ExtractionSession session;
+        io::AtomicWriter writer;
+        REQUIRE(!writer.open(session, dir / "blocked.bin"));
+    }
+    REQUIRE(!has_any_tmp_or_journal(dir));
+
+    io::ExtractionSession::set_flock_errno_for_test(0);
+    std::cout << "[PASS] flock_unsupported_extraction_and_sweep: ENOSYS/EOPNOTSUPP/ENOLCK/EINVAL "
+                 "succeed cleanly and EWOULDBLOCK leaves no journal\n";
+    rm_dir(dir);
+}
 #endif
 
 int main(int argc, char* argv[]) {
@@ -900,6 +1021,8 @@ int main(int argc, char* argv[]) {
         {"test_temp_names_crypto_random", test_temp_names_crypto_random, false},
 #ifndef _WIN32
         {"test_temp_mode_private_then_final", test_temp_mode_private_then_final, false},
+        {"test_flock_unsupported_extraction_and_sweep", test_flock_unsupported_extraction_and_sweep,
+         false},
 #endif
         {"test_abandon_and_destructor_disposition", test_abandon_and_destructor_disposition, false},
         {"test_journal_references_temp_during_flight", test_journal_references_temp_during_flight,
