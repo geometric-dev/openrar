@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Solid RAR5 archives starting with an empty file now decode:** `Decompressor50`
+  no longer skips reading a member's block header and Huffman tables when its
+  unpacked size is zero, so continuation members that clear `table_present`
+  inherit the tables carried by an empty leading (or intermediate) member.
+  Empty members with corrupt block headers or table descriptions are now
+  rejected instead of silently succeeding.
+
 ## [2.4.2] - 2026-11-14
 
 ### Performance

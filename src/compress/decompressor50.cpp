@@ -1082,7 +1082,7 @@ bool Decompressor50::read_tables(BitReader& reader, BlockHeader& header) {
 bool Decompressor50::decompress(const core::byte* src, size_t src_size, size_t dest_size,
                                 bool solid, OutputCallback flush_cb, size_t* out_written,
                                 bool* out_finished) {
-    if (src_size == 0 || dest_size == 0) return true;
+    if (src_size == 0) return true;
     if (src == nullptr) return false;
     BitReader reader(src, src_size);
     return decompress_internal(reader, dest_size, solid, flush_cb, out_written, out_finished);
@@ -1091,7 +1091,7 @@ bool Decompressor50::decompress(const core::byte* src, size_t src_size, size_t d
 bool Decompressor50::decompress(BitReader::InputCallback src_cb, size_t src_size, size_t dest_size,
                                 bool solid, OutputCallback flush_cb, size_t* out_written,
                                 bool* out_finished) {
-    if (src_size == 0 || dest_size == 0) return true;
+    if (src_size == 0) return true;
     BitReader reader(src_cb, src_size);
     return decompress_internal(reader, dest_size, solid, flush_cb, out_written, out_finished);
 }
@@ -1157,14 +1157,18 @@ bool Decompressor50::decompress_internal(BitReader& reader, size_t dest_size, bo
         // (see member_start_) resets even though the window carries.
         member_start_ = base_at_entry;
     }
-    if (dest_size == 0) return true;
-
+    // An empty member can still carry a block whose tables the next member of
+    // a solid chain reuses, so its header and tables are read even when there
+    // is no output to produce. Falling through with dest_size == 0 validates
+    // the table boundary and reports out_finished without running token decode.
     BlockHeader header;
     header.block_size = -1;
     // Need first header
     if (!read_block_header(reader, header)) return false;
     if (!read_tables(reader, header)) return false;
-    if (!header.table_present && !tables_ready_) return false;
+    if (!header.table_present && !tables_ready_ &&
+        !(dest_size == 0 && header.block_size == 0 && header.last_block_in_file))
+        return false;
 
     auto block_end_bit = [&](const BlockHeader& h) -> core::uint64 {
         if (h.block_size <= 0) return static_cast<core::uint64>(h.block_start) * 8;
